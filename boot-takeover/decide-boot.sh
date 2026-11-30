@@ -141,6 +141,114 @@ fi
 
 mode="$(cat "$STATE_DIR/boot_mode" 2>/dev/null || echo stock)"
 
+# 4. Off-Mode Battery Charging detection (Qualcomm PMIC VBUS PON / Poweroff-with-USB):
+#    On SDX75 + PMK8550, plugging in USB while powered off (or powering off while USB VBUS is attached)
+#    wakes the kernel with zte-power event_power_on_event=2 / boot=0x2 so Stock zte_topsw_mc + zte_topsw_devui
+#    can display quiet off-mode battery charging (`mode_power_off_charger`) with Wi-Fi & 5G off.
+#    Do NOT hijack off-mode charging into full OpenWrt, and preserve `boot_mode` on disk so holding the
+#    Power button later boots right back into OpenWrt!
+_pon_ev="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/event_power_on_event 2>/dev/null || :)"
+_pon_boot="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/boot 2>/dev/null || :)"
+_had_poff_once=0
+if [ -f "$STATE_DIR/poweroff_charger_once" ]; then
+	rm -f "$STATE_DIR/poweroff_charger_once" 2>/dev/null || :
+	sync
+	_had_poff_once=1
+fi
+
+_is_offmode_charger=0
+if [ "$_pon_ev" = "2" ] || [ "$_pon_boot" = "0x2" ] || [ "$_pon_boot" = "2" ]; then
+	_is_offmode_charger=1
+elif [ "$_had_poff_once" = "1" ] && [ "$_pon_ev" != "1" ]; then
+	_is_offmode_charger=1
+fi
+
+start_offmode_charger_guard() {
+	_saved_mode="$1"
+	(
+		# Wait up to 35s for Stock zte_topsw_mc to enter mode_power_off_charger
+		_seen_chg=0
+		for _i in $(seq 1 35); do
+			_ms="$(awk -F"'" '/option mode_main_state/{print $2; exit}' /etc/config/zwrt_zte_mc_tmp 2>/dev/null || :)"
+			case "$_ms" in
+				mode_power_off_charger*)
+					_seen_chg=1
+					break
+					;;
+			esac
+			sleep 1
+		done
+
+		_unplug_sec=0
+		while :; do
+			# If user long-presses physical Power button to turn router ON from off-mode charging,
+			# zte_topsw_mc switches mode_main_state -> mode_power_on*: reboot straight into OpenWrt!
+			_cur_bm="$(cat "$STATE_DIR/boot_mode" 2>/dev/null || echo "$_saved_mode")"
+			if [ "$_cur_bm" = "persistent" ] || [ "$_cur_bm" = "once" ]; then
+				_ms="$(awk -F"'" '/option mode_main_state/{print $2; exit}' /etc/config/zwrt_zte_mc_tmp 2>/dev/null || :)"
+				case "$_ms" in
+					mode_power_on*)
+						if [ "$_seen_chg" = "1" ]; then
+							rm -f "$STATE_DIR/poweroff_charger_once" 2>/dev/null || :
+							umount -l /sys/class/power/zte_power/event_power_on_event 2>/dev/null || :
+							umount -l /sys/class/power/zte_power/boot 2>/dev/null || :
+							echo "[u60-boot] Power-key boot requested from off-mode charger -> rebooting into OpenWrt" > /dev/kmsg 2>/dev/null || :
+							sync
+							/sbin/reboot -f
+							exit 0
+						fi
+						;;
+					mode_power_off_charger*)
+						_seen_chg=1
+						;;
+				esac
+			fi
+
+			# Safety fallback: if USB VBUS is unplugged for >=6s after PMIC glink settles, ensure clean poweroff
+			_up_s="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+			if [ "${_up_s:-0}" -ge 20 ]; then
+				_cc="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/event_charger_connected 2>/dev/null || echo 0)"
+				_uo="$(tr -d ' \t\r\n' < /sys/class/power_supply/usb/online 2>/dev/null || echo 0)"
+				_cp="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/charger_zte/present_mbb 2>/dev/null || echo 0)"
+				_vn="$(tr -d ' \t\r\n' < /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)"
+				case "$_vn" in ''|*[!0-9-]*) _vn=0 ;; esac
+				if [ "${_cc:-0}" = "0" ] && [ "${_uo:-0}" = "0" ] && [ "${_cp:-0}" = "0" ] && [ "$_vn" -lt 4000000 ] 2>/dev/null; then
+					_unplug_sec=$((_unplug_sec + 1))
+					if [ "$_unplug_sec" -ge 6 ]; then
+						echo "[u60-boot] USB unplugged during off-mode charging -> powering off" > /dev/kmsg 2>/dev/null || :
+						[ -e /proc/zte_poweroff ] && printf '1' > /proc/zte_poweroff 2>/dev/null || :
+						sleep 3
+						/sbin/poweroff -f 2>/dev/null || /bin/busybox poweroff -f
+						exit 0
+					fi
+				else
+					_unplug_sec=0
+				fi
+			fi
+			sleep 1
+		done
+	) >/dev/null 2>&1 </dev/null &
+}
+
+if [ "$_is_offmode_charger" = "1" ] && { [ "$mode" = "persistent" ] || [ "$mode" = "once" ]; }; then
+	echo "stock" > "$DECISION_FILE"
+	echo "OFF_MODE_CHARGER" > "$STATE_DIR/last_boot_status"
+	echo "[u60-boot] Off-mode USB charging detected (pon_ev=${_pon_ev:-?}, boot=${_pon_boot:-?}, poff_once=${_had_poff_once}) -> entering Stock mode_power_off_charger (preserving boot_mode=$mode)" > /dev/kmsg 2>/dev/null || :
+	mkdir -p /tmp/.u60-pon-ovr 2>/dev/null || :
+	if [ -f /sys/class/power/zte_power/event_power_on_event ] && [ "${_pon_ev:-}" != "2" ]; then
+		printf '2\n' > /tmp/.u60-pon-ovr/event_power_on_event
+		mount --bind /tmp/.u60-pon-ovr/event_power_on_event /sys/class/power/zte_power/event_power_on_event 2>/dev/null || :
+	fi
+	if [ -f /sys/class/power/zte_power/boot ] && [ "${_pon_boot:-}" != "0x2" ] && [ "${_pon_boot:-}" != "2" ]; then
+		printf '0x2\n' > /tmp/.u60-pon-ovr/boot
+		mount --bind /tmp/.u60-pon-ovr/boot /sys/class/power/zte_power/boot 2>/dev/null || :
+	fi
+	start_offmode_charger_guard "$mode"
+	start_stock_ssr_guard
+	sync
+	exit 0
+fi
+
 start_bootsplash() {
 	echo "0|初始化基带" > /tmp/.u60-boot-stage 2>/dev/null || :
 	for _bs in "$CUSTOM_BASE/bin/u60-bootsplash" "$CUSTOM_BASE/current/usr/sbin/u60-bootsplash"; do
