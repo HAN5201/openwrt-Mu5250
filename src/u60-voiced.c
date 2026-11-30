@@ -1061,16 +1061,24 @@ static void wake_screen_ui_proc(void) {
     closedir(dp);
 }
 
-static void trigger_bark_call(const char *kind, const char *num, int dur_sec) {
-    char safe[48], dstr[16];
+static void trigger_bark_call(const char *kind, const char *num, int dur_sec, const char *call_ts) {
+    char safe[48], dstr[16], tstr[32];
     sanitize_phone_number(num, safe, sizeof(safe));
     if (safe[0] == '\0') snprintf(safe, sizeof(safe), "未知号码");
     snprintf(dstr, sizeof(dstr), "%d", dur_sec > 0 ? dur_sec : 0);
+    snprintf(tstr, sizeof(tstr), "%s", (call_ts && call_ts[0]) ? call_ts : "");
+    if (kind && strcmp(kind, "missed") == 0) {
+        int inf = open("/tmp/.u60-bark-mc-inflight", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (inf >= 0) {
+            if (tstr[0]) { ssize_t _w = write(inf, tstr, strlen(tstr)); (void)_w; }
+            close(inf);
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
-        execl("/usr/bin/ucode", "ucode", "/usr/sbin/u60-bark", "push-call", kind, safe, dstr, (char *)NULL);
+        execl("/usr/bin/ucode", "ucode", "/usr/sbin/u60-bark", "push-call", kind, safe, dstr, tstr, (char *)NULL);
         _exit(0);
     }
 }
@@ -1163,7 +1171,7 @@ static int vm_close_and_commit_locked(const char *rat_str) {
     save_voicemails_locked();
 
     if (g_cfg.bark_missed)
-        trigger_bark_call("voicemail", g_vms[0].number, dur_s);
+        trigger_bark_call("voicemail", g_vms[0].number, dur_s, g_vms[0].time);
     (void)rat_str;
     return dur_s;
 }
@@ -2090,7 +2098,7 @@ static void handle_call_table_update_locked(uint8_t cid, uint8_t st, uint8_t cty
                           (strcmp(g_call_dir, "in") == 0 && !g_call_ever_answered && !g_call_local_ended);
             append_history_ext_locked(g_call_dir, g_remote_num, dur, missed, (was_vm && vm_dur > 0), g_call_rat);
             if (missed && g_cfg.bark_missed && !(was_vm && vm_dur > 0))
-                trigger_bark_call("missed", g_remote_num, 0);
+                trigger_bark_call("missed", g_hist[0].number, 0, g_hist[0].time);
         }
         g_call_id = 0;
         g_qmi_state = 0;
@@ -2150,7 +2158,7 @@ static void handle_call_table_update_locked(uint8_t cid, uint8_t st, uint8_t cty
         if (g_remote_num[0] != '\0') {
             g_bark_incoming_sent = true;
             if (g_cfg.bark_incoming)
-                trigger_bark_call("incoming", g_remote_num, 0);
+                trigger_bark_call("incoming", g_remote_num, 0, NULL);
         }
     }
 

@@ -306,11 +306,14 @@ typedef struct {
     int       sms_n;
     int       bark_enabled;
     int       bark_configured;
+    int       bark_auto_read_sms;
+    int       bark_auto_read_mc;
     char      bark_group[32];
     char      bark_last_time[24];
     int       bark_last_ok;
     char      bark_last_sender[32];
     uint32_t  bark_test_pend_until;
+    uint32_t  bark_opt_pend_until;
 
     /* 5G VoNR / VoLTE Voice Call & SIP State */
     int       voice_enabled;
@@ -395,6 +398,7 @@ void state_act_nfc_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_traffic_cfg(u60_state_t *s, int quota_gb, int reset_day, int warn_pct, int reset_used, uint32_t now_ms);
 int  state_act_speedtest_select(u60_state_t *s, int idx, uint32_t now_ms);
 void state_act_bark_test(u60_state_t *s, uint32_t now_ms);
+void state_act_bark_set_opt(u60_state_t *s, int opt_mc, int enable, uint32_t now_ms);
 
 /* Non-blocking async actions */
 int  state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now_ms);

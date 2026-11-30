@@ -12,6 +12,9 @@ const IDX_CACHE  = '/tmp/u60-bark-idx.txt';
 const WAIT_FILE  = '/tmp/u60-bark-multipart-wait.json';
 const WOKEN_FILE = '/tmp/u60-bark-woken.json';
 const RETRY_FILE = '/tmp/u60-bark-retries.json';
+const DISM_FILE  = '/data/openwrt-custom/state/dismissed_notifs.dat';
+const VOICE_HIST = '/data/openwrt-custom/state/voice-history.json';
+const MC_INFLIGHT = '/tmp/.u60-bark-mc-inflight';
 
 function safe_json(raw, fallback) {
 	if (type(raw) != 'string' || length(trim(raw)) == 0)
@@ -64,8 +67,71 @@ function load_cfg() {
 		group: j.group || 'U60Pro短信',
 		auto_copy_code: (j.auto_copy_code !== false),
 		auto_delete_pushed: !!j.auto_delete_pushed,
+		auto_read_sms: !!j.auto_read_sms,
+		auto_read_missed_call: !!j.auto_read_missed_call,
 		include_device_tag: (j.include_device_tag !== false)
 	};
+}
+
+function sq(v) {
+	return "'" + replace('' + (v ?? ''), /'/g, "'\\''") + "'";
+}
+
+function append_dismissed_keys(new_keys) {
+	if (type(new_keys) != 'array' || length(new_keys) == 0)
+		return;
+	fs.mkdir('/data/openwrt-custom/state');
+	let raw = fs.readfile(DISM_FILE) || '';
+	let arr = [];
+	for (let ln in split(replace(raw, /\r/g, ''), '\n')) {
+		ln = trim(ln);
+		if (length(ln) > 0) push(arr, ln);
+	}
+	for (let nk in new_keys) {
+		nk = trim('' + (nk || ''));
+		if (length(nk) > 0) push(arr, nk);
+	}
+	let dedup = [];
+	let seen = {};
+	for (let k in arr) {
+		if (seen[k]) continue;
+		seen[k] = true;
+		push(dedup, k);
+	}
+	if (length(dedup) > 128)
+		dedup = slice(dedup, length(dedup) - 128);
+	let tmp = `${DISM_FILE}.tmp.bark`;
+	fs.writefile(tmp, length(dedup) ? (join('\n', dedup) + '\n') : '');
+	fs.rename(tmp, DISM_FILE);
+}
+
+function mark_sms_read_local(m) {
+	if (!m) return;
+	let id = '' + (m.id || '0');
+	let tm = '' + (m.time || '');
+	sh(`/usr/bin/u60-ctl sms-read ${sq(id)} ${sq(tm)}`);
+	if (length(tm) > 0)
+		append_dismissed_keys([ `sms_lat:${tm}` ]);
+}
+
+function mark_missed_call_read_local(num, call_ts) {
+	let ks = [];
+	if (call_ts && length(call_ts) > 0)
+		push(ks, `mc:${call_ts}:${num || '未知号码'}`);
+	let hist = safe_json(fs.readfile(VOICE_HIST) || '[]', []);
+	if (type(hist) == 'array') {
+		for (let it in hist) {
+			if (type(it) != 'object' || !it.missed || it.voicemail)
+				continue;
+			let it_num = '' + (it.number || '未知号码');
+			let it_tm  = '' + (it.time || '0');
+			if (!num || num == '未知号码' || it_num == num || (call_ts && it_tm == call_ts)) {
+				push(ks, `mc:${it_tm}:${it_num}`);
+				break;
+			}
+		}
+	}
+	append_dismissed_keys(ks);
 }
 
 function save_cfg(c) {
@@ -322,6 +388,8 @@ if (cmd == 'status') {
 		group: (p.group != null && length(trim('' + p.group)) > 0) ? trim('' + p.group) : 'U60Pro短信',
 		auto_copy_code: (p.auto_copy_code != null) ? !!p.auto_copy_code : prev.auto_copy_code,
 		auto_delete_pushed: (p.auto_delete_pushed != null) ? !!p.auto_delete_pushed : prev.auto_delete_pushed,
+		auto_read_sms: (p.auto_read_sms != null) ? !!p.auto_read_sms : prev.auto_read_sms,
+		auto_read_missed_call: (p.auto_read_missed_call != null) ? !!p.auto_read_missed_call : prev.auto_read_missed_call,
 		include_device_tag: (p.include_device_tag != null) ? !!p.include_device_tag : prev.include_device_tag
 	};
 	save_cfg(next);
@@ -377,17 +445,21 @@ if (cmd == 'status') {
 		let seen = load_seen();
 		seen[msg_fingerprint(m)] = time();
 		save_seen(seen);
+		if (cfg.auto_read_sms && m.id)
+			mark_sms_read_local(m);
 	}
 	print(sprintf('%J\n', res));
 } else if (cmd == 'push-call') {
+	let kind = ARGV[1] || 'incoming';
 	let cfg = load_cfg();
 	if (!cfg.enabled || !cfg.device_key) {
+		if (kind == 'missed') fs.unlink(MC_INFLIGHT);
 		print('{"ok":false,"skipped":true}\n');
 		exit(0);
 	}
-	let kind = ARGV[1] || 'incoming';
 	let num  = sanitize_utf8(trim('' + (ARGV[2] || '未知号码'))) || '未知号码';
 	let dur_s = int(ARGV[3] || 0);
+	let call_ts = trim('' + (ARGV[4] || ''));
 	let now_s = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
 	let sub = cfg.include_device_tag ? `${now_s} · ZTE U60 Pro` : now_s;
 	let title, body, opts, preview_txt;
@@ -408,10 +480,14 @@ if (cmd == 'status') {
 		preview_txt = `[来电振铃] ${num}`;
 	}
 	let res = send_bark_push(cfg, title, sub, body, '', opts);
+	if (kind == 'missed' && res.ok && cfg.auto_read_missed_call) {
+		mark_missed_call_read_local(num, call_ts);
+	}
+	if (kind == 'missed') fs.unlink(MC_INFLIGHT);
 	push_hist_entry({
 		push_time: now_s,
 		sender: num,
-		sms_time: now_s,
+		sms_time: call_ts || now_s,
 		code: '',
 		preview: preview_txt,
 		ok: res.ok,
@@ -472,15 +548,6 @@ if (cmd == 'status') {
 		let fp = msg_fingerprint(m);
 		if (seen[fp]) continue;
 
-		// Wake up Small Screen AT MOST ONCE per unique SMS (never on Bark push retries!)
-		if (!woken[fp]) {
-			woken[fp] = now;
-			save_woken(woken);
-			system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
-			fs.writefile('/tmp/u60-wake-sms', fp + '\n');
-			system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
-		}
-
 		let rt = (type(retry_map[fp]) == 'object') ? retry_map[fp] : { tries: 0, next_ts: 0 };
 		if (rt.next_ts > now) {
 			next_retry[fp] = rt;
@@ -511,8 +578,27 @@ if (cmd == 'status') {
 				let csv = join(',', m.ids);
 				sh(`/usr/bin/u60-ctl sms-delete '${replace(csv, /[^0-9a-z:,]/g, '')}'`);
 				cur_idx_sig = get_wms_index_sig();
+				woken[fp] = now;
+				save_woken(woken);
+			} else if (cfg.auto_read_sms) {
+				mark_sms_read_local(m);
+				woken[fp] = now;
+				save_woken(woken);
+			} else if (!woken[fp]) {
+				woken[fp] = now;
+				save_woken(woken);
+				system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
+				fs.writefile('/tmp/u60-wake-sms', fp + '\n');
+				system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
 			}
 		} else {
+			if (!woken[fp]) {
+				woken[fp] = now;
+				save_woken(woken);
+				system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
+				fs.writefile('/tmp/u60-wake-sms', fp + '\n');
+				system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
+			}
 			let ntries = int(rt.tries || 0) + 1;
 			if (ntries >= 6) {
 				// Give up after 6 attempts (~9 min offline) so offline SIMs do not spin curl forever

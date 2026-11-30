@@ -157,7 +157,9 @@ return view.extend({
 			sound: document.getElementById('u60-bark-sound').value,
 			group: (document.getElementById('u60-bark-group').value || 'U60Pro短信').trim(),
 			auto_copy_code: document.getElementById('u60-bark-autocopy').checked,
-			auto_delete_pushed: document.getElementById('u60-bark-autodel').checked
+			auto_delete_pushed: document.getElementById('u60-bark-autodel').checked,
+			auto_read_sms: document.getElementById('u60-bark-autoreadsms').checked,
+			auto_read_missed_call: document.getElementById('u60-bark-autoreadmc').checked
 		};
 	},
 
@@ -360,7 +362,7 @@ return view.extend({
 		}, [
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-					E('h3', { 'style': 'margin:0;' }, [ '1. 短信推送通知 (Bark)' ]),
+					E('h3', { 'style': 'margin:0;' }, [ '1. 消息推送通知 (Bark)' ]),
 					E('span', {
 						'id': 'u60-bark-status-badge',
 						'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;color:#fff;background:' + (barkActive ? '#10b981' : '#64748b')
@@ -454,6 +456,14 @@ return view.extend({
 					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
 						E('input', { 'id': 'u60-bark-autocopy', 'type': 'checkbox', 'checked': bcfg.auto_copy_code !== false ? '' : null }),
 						'自动识别验证码并附带复制参数 (autoCopy)'
+					]),
+					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
+						E('input', { 'id': 'u60-bark-autoreadsms', 'type': 'checkbox', 'checked': bcfg.auto_read_sms ? '' : null }),
+						'短信转发成功后本机自动标为已读'
+					]),
+					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
+						E('input', { 'id': 'u60-bark-autoreadmc', 'type': 'checkbox', 'checked': bcfg.auto_read_missed_call ? '' : null }),
+						'未接来电转发成功后本机不再提示未读'
 					]),
 					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
 						E('input', { 'id': 'u60-bark-autodel', 'type': 'checkbox', 'checked': bcfg.auto_delete_pushed ? '' : null }),

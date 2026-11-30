@@ -33,6 +33,7 @@
 #define PLMN_DONE    "/tmp/u60-plmn-scan-done"
 #define PREFS_PATH   "/data/openwrt-custom/state/screen.conf"
 #define TRAFFIC_PATH "/data/openwrt-custom/state/traffic.dat"
+#define BARK_CFG_PATH "/data/openwrt-custom/state/bark.json"
 #define GESTURE_SYSFS "/sys/devices/platform/soc/9c0000.qcom,qupv3_0_geni_se/994000.i2c/i2c-1/1-0055/sitronix_ts_i2c.0/gesture"
 
 static void sync_hw_dt2w(int dt2w)
@@ -51,6 +52,12 @@ static uint32_t g_last_hist_ms = 0;
 static time_t   g_vc_sec = 0;
 static long     g_vc_nsec = -1;
 static off_t    g_vc_size = -1;
+static time_t   g_bk_sec = 0;
+static long     g_bk_nsec = -1;
+static off_t    g_bk_size = -1;
+static int      g_bk_has_cfg = 0;
+static int      g_bk_auto_sms = 0;
+static int      g_bk_auto_mc = 0;
 static int      g_saved_wf_mask = 2; /* bit0=2.4G, bit1=5G, bit2=6G; default 5G */
 static uint32_t g_last_nbr_poll_ms = 0;
 static uint32_t g_last_nbr_lease_ms = 0;
@@ -1096,6 +1103,31 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         json_get(js, "bark_last_time", s->bark_last_time, sizeof(s->bark_last_time));
         if (json_get(js, "bark_last_ok", v, sizeof(v))) s->bark_last_ok = !strcmp(v, "true");
         json_get(js, "bark_last_sender", s->bark_last_sender, sizeof(s->bark_last_sender));
+        if (!ms_before(now_ms, s->bark_opt_pend_until)) {
+            s->bark_opt_pend_until = 0;
+            struct stat bst;
+            if (stat(BARK_CFG_PATH, &bst) == 0) {
+                if (bst.st_mtim.tv_sec != g_bk_sec || bst.st_mtim.tv_nsec != g_bk_nsec || bst.st_size != g_bk_size) {
+                    char bjs[1024];
+                    if (read_file_buf(BARK_CFG_PATH, bjs, sizeof(bjs)) > 2) {
+                        g_bk_auto_sms = (json_get(bjs, "auto_read_sms", v, sizeof(v)) && !strcmp(v, "true")) ? 1 : 0;
+                        g_bk_auto_mc  = (json_get(bjs, "auto_read_missed_call", v, sizeof(v)) && !strcmp(v, "true")) ? 1 : 0;
+                        g_bk_has_cfg  = 1;
+                    }
+                    g_bk_sec  = bst.st_mtim.tv_sec;
+                    g_bk_nsec = bst.st_mtim.tv_nsec;
+                    g_bk_size = bst.st_size;
+                }
+                if (g_bk_has_cfg) {
+                    s->bark_auto_read_sms = g_bk_auto_sms;
+                    s->bark_auto_read_mc  = g_bk_auto_mc;
+                }
+            } else {
+                g_bk_has_cfg = 0;
+                if (json_get(js, "bark_auto_read_sms", v, sizeof(v))) s->bark_auto_read_sms = !strcmp(v, "true");
+                if (json_get(js, "bark_auto_read_mc", v, sizeof(v))) s->bark_auto_read_mc = !strcmp(v, "true");
+            }
+        }
         if (s->bark_test_pend_until && !ms_before(now_ms, s->bark_test_pend_until))
             s->bark_test_pend_until = 0;
         {
@@ -1909,6 +1941,24 @@ void state_act_bark_test(u60_state_t *s, uint32_t now_ms)
     run_bg("/usr/sbin/u60-bark test >/dev/null && touch /tmp/.u60-force-slow");
 }
 
+void state_act_bark_set_opt(u60_state_t *s, int opt_mc, int enable, uint32_t now_ms)
+{
+    if (!s) return;
+    int en = enable ? 1 : 0;
+    if (opt_mc)
+        s->bark_auto_read_mc = en;
+    else
+        s->bark_auto_read_sms = en;
+    s->bark_opt_pend_until = ms_deadline(now_ms, 3000);
+    g_bk_size = -2;
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd),
+             "/usr/sbin/u60-bark set '{\"%s\":%s}' >/dev/null && touch /tmp/.u60-force-slow",
+             opt_mc ? "auto_read_missed_call" : "auto_read_sms",
+             en ? "true" : "false");
+    run_bg(cmd);
+}
+
 void state_act_oc_toggle(u60_state_t *s, int enable, uint32_t now_ms)
 {
     s->oc_running = enable ? 1 : 0;
@@ -2268,6 +2318,15 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->sms_latest_sender, sizeof(s->sms_latest_sender), "10086");
     snprintf(s->sms_latest_time, sizeof(s->sms_latest_time), "2026-11-25 02:18:22");
     snprintf(s->sms_latest_text, sizeof(s->sms_latest_text), "%.1023s", s->sms[0].text);
+
+    s->bark_enabled = 1;
+    s->bark_configured = 1;
+    s->bark_auto_read_sms = 1;
+    s->bark_auto_read_mc = 1;
+    snprintf(s->bark_group, sizeof(s->bark_group), "U60Pro");
+    snprintf(s->bark_last_time, sizeof(s->bark_last_time), "18:45:12");
+    s->bark_last_ok = 1;
+    snprintf(s->bark_last_sender, sizeof(s->bark_last_sender), "10086");
 
     s->voice_enabled = 1;
     s->voice_ims = 1;

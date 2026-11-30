@@ -360,6 +360,7 @@ klog "Starting OpenWrt 25.12.6 procd from $ROOTFS"
 "$UNSHARE_BIN" --mount --propagation private -- /bin/sh -c '
 	set -eu
 	R="'"$ROOTFS"'"
+	mount --bind "$R" "$R"
 	mount -t tmpfs -o mode=1777,nosuid,nodev,noatime,size=256M tmpfs "$R/tmp"
 	mkdir -p "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state"
 	[ -f /tmp/.u60-usb-ids ] && cp -pf /tmp/.u60-usb-ids "$R/tmp/.u60-usb-ids" 2>/dev/null || :

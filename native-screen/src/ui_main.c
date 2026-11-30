@@ -122,6 +122,8 @@ enum {
     ACT_TRAF_RESET_USED,
     ACT_IPCHK_REFRESH,
     ACT_BARK_TEST,
+    ACT_BARK_TOGGLE_SMS_READ,
+    ACT_BARK_TOGGLE_MC_READ,
     ACT_SMS_SELECT,
     ACT_SMS_OPEN,
     ACT_SMS_READ_ALL,
@@ -1861,14 +1863,29 @@ static void make_mcall_key(const u60_call_hist_t *ch, char *out, size_t cap)
              (ch && ch->number[0]) ? ch->number : "0");
 }
 
+static int is_mc_bark_inflight(const u60_state_t *s)
+{
+    if (!s || !s->bark_enabled || !s->bark_configured || !s->bark_auto_read_mc)
+        return 0;
+    struct stat ist;
+    if (stat("/tmp/.u60-bark-mc-inflight", &ist) != 0)
+        return 0;
+    time_t now_ep = time(NULL);
+    if (now_ep > ist.st_mtim.tv_sec && (now_ep - ist.st_mtim.tv_sec) >= 12)
+        return 0;
+    return 1;
+}
+
 static int count_active_missed_calls(const u60_state_t *s, const ui_nav_t *nv)
 {
     if (!s || !nv) return 0;
     int cnt = 0;
+    int mc_inflight = is_mc_bark_inflight(s);
     char kbuf[NOTIF_KEY_CAP];
     for (int i = 0; i < s->call_hist_n; i++) {
         const u60_call_hist_t *ch = &s->call_hist[i];
         if (!ch->missed || ch->voicemail) continue;
+        if (i == 0 && mc_inflight) continue;
         make_mcall_key(ch, kbuf, sizeof(kbuf));
         if (!is_notif_dismissed(nv, kbuf))
             cnt++;
@@ -2023,9 +2040,12 @@ static int build_cover_notifs(const u60_state_t *s, ui_nav_t *nv,
     /* 1c. Missed Call Notifications (synced with Web UI voice-history.json) */
     if (s->call_hist_n > 0) {
         int active_mc_n = count_active_missed_calls(s, nv);
+        int mc_inflight = is_mc_bark_inflight(s);
         for (int i = 0; i < s->call_hist_n && n < max_n; i++) {
             const u60_call_hist_t *ch = &s->call_hist[i];
             if (!ch->missed || ch->voicemail)
+                continue;
+            if (i == 0 && mc_inflight)
                 continue;
             make_mcall_key(ch, kbuf, sizeof(kbuf));
             if (is_notif_dismissed(nv, kbuf))
@@ -3582,10 +3602,10 @@ static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme
     gfx_chevron_right(g, 294.0f, 236.0f, 4.2f, th->txt_sub, 245);
     gfx_hit_add(g, 164, 214, 146, 44, ACT_POWER_MENU, 0);
 
-    /* Row 4: 短信推送 (Bark) & 内存释放 (y=264, h=50) */
+    /* Row 4: 消息推送 (Bark) & 内存释放 (y=264, h=50) */
     gfx_glass_card(g, 10, 264, 146, 50, 14, s->bark_enabled);
     gfx_icon_badge(g, 20, 275, 28, RGB(139, 92, 246), ICON_BELL);
-    gfx_text_vcenter(g, FONT_UI, 14, 56, 280, "短信推送", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 14, 56, 280, "消息推送", th->txt_main, 255, ALIGN_LEFT);
     gfx_text_vcenter(g, FONT_UI, 12, 56, 299,
                      s->bark_enabled ? (s->bark_configured ? "Bark 已启用" : "未配置密钥") : "Bark 未启用",
                      th->txt_muted, 255, ALIGN_LEFT);
@@ -4667,10 +4687,10 @@ static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
 
 static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
-    int y = 72;
+    int y = 68;
     int testing = ms_before(now_ms, s->bark_test_pend_until);
 
-    gfx_glass_card(g, 10, y, 300, 184, 16, s->bark_enabled);
+    gfx_glass_card(g, 10, y, 300, 158, 16, s->bark_enabled);
     const char *k[5] = {
         "推送服务状态",
         "推送密钥",
@@ -4684,14 +4704,14 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
     snprintf(v[2], sizeof(v[2]), "%s", s->bark_group[0] ? s->bark_group : "U60Pro");
     snprintf(v[3], sizeof(v[3]), "%s", s->bark_last_time[0] ? s->bark_last_time : "暂无记录");
     if (!s->bark_last_time[0])
-        snprintf(v[4], sizeof(v[4]), "等待新短信或测试通知");
+        snprintf(v[4], sizeof(v[4]), "等待新消息或测试通知");
     else if (s->bark_last_ok)
         snprintf(v[4], sizeof(v[4]), "发送成功 (%s)", s->bark_last_sender[0] ? s->bark_last_sender : "Bark");
     else
         snprintf(v[4], sizeof(v[4]), "发送失败");
 
     for (int i = 0; i < 5; i++) {
-        int ry = y + 24 + i * 33;
+        int ry = y + 21 + i * 29;
         gfx_col_t vc = th->txt_main;
         if (i == 0) vc = s->bark_enabled ? th->ok : th->txt_muted;
         else if (i == 4 && s->bark_last_time[0]) vc = s->bark_last_ok ? th->ok : th->bad;
@@ -4699,7 +4719,26 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
         gfx_text_vcenter(g, (i == 3 && s->bark_last_time[0]) ? FONT_NUM : FONT_UI,
                          12, 296, ry, v[i], vc, 255, ALIGN_RIGHT);
     }
-    y += 196;
+    y += 168;
+
+    /* Grouped Unread Auto-Clear Switches Card (h=128) */
+    gfx_glass_card(g, 10, y, 300, 128, 16, 0);
+
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 22, "短信转发后自动已读", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 44, "Bark 推送成功后本机不再显示未读", th->txt_muted, 235, ALIGN_LEFT);
+    gfx_ios_switch(g, 258, y + 21, 38, 22, s->bark_auto_read_sms);
+    gfx_hit_add(g, 10, y, 300, 64, ACT_BARK_TOGGLE_SMS_READ, 0);
+
+    gfx_fill_rect(g, 22, y + 64, 276, 1,
+                  th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                  th->is_light ? 16 : 22);
+
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 86, "未接来电转发后自动已读", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 108, "Bark 推送成功后本机不再提示未读", th->txt_muted, 235, ALIGN_LEFT);
+    gfx_ios_switch(g, 258, y + 85, 38, 22, s->bark_auto_read_mc);
+    gfx_hit_add(g, 10, y + 64, 300, 64, ACT_BARK_TOGGLE_MC_READ, 0);
+
+    y += 142;
 
     gfx_round_rect(g, 20, y, 280, 40, 14,
                    testing ? RGB(71, 85, 105) : RGB(59, 130, 246), 230, RGB(255, 255, 255), 40);
@@ -4708,7 +4747,7 @@ static int draw_sub_bark(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
                      RGB(255, 255, 255), 255, ALIGN_CENTER);
     if (!testing)
         gfx_hit_add(g, 18, y - 2, 284, 44, ACT_BARK_TEST, 0);
-    return y + 56;
+    return y + 54;
 }
 
 static int get_sms_items_view(const u60_state_t *s, u60_sms_t *fallback_out, const u60_sms_t **list_out)
@@ -4937,7 +4976,7 @@ static int draw_sub_voice_log(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
             int mc_unread = 0;
             if (is_mc) {
                 make_mcall_key(ch, kbuf, sizeof(kbuf));
-                mc_unread = !is_notif_dismissed(nv, kbuf);
+                mc_unread = !(i == 0 && is_mc_bark_inflight(s)) && !is_notif_dismissed(nv, kbuf);
             }
 
             gfx_glass_card(g, 10, y, 300, 58, 14, mc_unread);
@@ -5017,7 +5056,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CHARTS:    title = "系统状态监控"; break;
     case SUB_TRAFFIC:   title = "流量统计与限额"; break;
     case SUB_IPCHECK:   title = "出口 IP 查询"; break;
-    case SUB_BARK:      title = "短信推送 (Bark)"; break;
+    case SUB_BARK:      title = "消息推送 (Bark)"; break;
     case SUB_TOOLS:     title = "应用"; break;
     case SUB_SETTINGS:  title = "设置"; break;
     case SUB_VOICE_LOG:
@@ -6089,6 +6128,14 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         state_act_bark_test(s, now_ms);
         show_toast(nv, "正在发送测试通知...", now_ms);
         break;
+    case ACT_BARK_TOGGLE_SMS_READ:
+        state_act_bark_set_opt(s, 0, !s->bark_auto_read_sms, now_ms);
+        show_toast(nv, s->bark_auto_read_sms ? "已开启短信转发自动已读" : "已关闭短信转发自动已读", now_ms);
+        break;
+    case ACT_BARK_TOGGLE_MC_READ:
+        state_act_bark_set_opt(s, 1, !s->bark_auto_read_mc, now_ms);
+        show_toast(nv, s->bark_auto_read_mc ? "已开启未接来电自动已读" : "已关闭未接来电自动已读", now_ms);
+        break;
     case ACT_SMS_OPEN: {
         u60_sms_t fallback_sms;
         const u60_sms_t *list = NULL;
@@ -6767,24 +6814,29 @@ int main(int argc, char **argv)
                 {
                     char cur_vm_id[48] = "";
                     char cur_mc_key[NOTIF_KEY_CAP] = "";
+                    int mc_inflight = is_mc_bark_inflight(&st);
                     for (int i = 0; i < st.vm_n; i++) {
                         if (!st.vms[i].read && st.vms[i].id[0]) {
                             snprintf(cur_vm_id, sizeof(cur_vm_id), "%s", st.vms[i].id);
                             break;
                         }
                     }
-                    for (int i = 0; i < st.call_hist_n; i++) {
-                        if (st.call_hist[i].missed && !st.call_hist[i].voicemail) {
-                            make_mcall_key(&st.call_hist[i], cur_mc_key, sizeof(cur_mc_key));
-                            break;
+                    if (!mc_inflight) {
+                        for (int i = 0; i < st.call_hist_n; i++) {
+                            if (st.call_hist[i].missed && !st.call_hist[i].voicemail) {
+                                make_mcall_key(&st.call_hist[i], cur_mc_key, sizeof(cur_mc_key));
+                                break;
+                            }
                         }
+                    } else {
+                        busy_anim = 1;
                     }
                     if (cur_vm_id[0] && strcmp(cur_vm_id, prev_top_vm_id) != 0) {
                         nv.cover_notif_idx = 0;
                         dirty = 1;
                         if (!nv.in_cover && !nv.in_shade && nv.subpage != SUB_VOICE_LOG)
                             show_toast(&nv, "收到新语音留言", now);
-                    } else if (cur_mc_key[0] && strcmp(cur_mc_key, prev_top_mc_key) != 0 &&
+                    } else if (!mc_inflight && cur_mc_key[0] && strcmp(cur_mc_key, prev_top_mc_key) != 0 &&
                                !is_notif_dismissed(&nv, cur_mc_key)) {
                         nv.cover_notif_idx = 0;
                         dirty = 1;
@@ -6792,7 +6844,8 @@ int main(int argc, char **argv)
                             show_toast(&nv, "有新的未接来电", now);
                     }
                     snprintf(prev_top_vm_id, sizeof(prev_top_vm_id), "%s", cur_vm_id);
-                    snprintf(prev_top_mc_key, sizeof(prev_top_mc_key), "%s", cur_mc_key);
+                    if (!mc_inflight)
+                        snprintf(prev_top_mc_key, sizeof(prev_top_mc_key), "%s", cur_mc_key);
                 }
                 busy_anim = state_has_pending(&st, now);
                 if (busy_anim) dirty = 1;

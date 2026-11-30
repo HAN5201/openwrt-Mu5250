@@ -859,9 +859,16 @@ function poll_sms_summary() {
 		let is_new = (total_cnt > prev_sms_cnt) ||
 		             (total_cnt > 0 && cur_sig != prev_sms_sig && cached_slow.sms_latest_time >= prev_sms_time);
 		if (is_new) {
-			system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
-			fs.writefile('/tmp/u60-wake-sms', cur_sig + '\n');
-			system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
+			let bcfg = json(read_first(BARK_CFG, '{}') || '{}') || {};
+			let defer_to_bark = !!(bcfg.enabled && length(trim('' + (bcfg.device_key || ''))) > 0 &&
+			                       (bcfg.auto_read_sms || bcfg.auto_delete_pushed));
+			if (defer_to_bark) {
+				system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
+			} else {
+				system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
+				fs.writefile('/tmp/u60-wake-sms', cur_sig + '\n');
+				system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
+			}
 		}
 	}
 	prev_sms_sig = cur_sig;
@@ -1124,6 +1131,8 @@ function load_bark_summary() {
 		configured: has_key,
 		server: c.server || 'https://api.day.app',
 		group: c.group || 'U60Pro短信',
+		auto_read_sms: !!c.auto_read_sms,
+		auto_read_missed_call: !!c.auto_read_missed_call,
 		last_time: last ? (last.push_time || '') : '',
 		last_ok: last ? (!!last.ok) : false,
 		last_sender: last ? (last.sender || '') : '',
@@ -1974,6 +1983,8 @@ function build_full_state(ui_active) {
 		bark_enabled: bark_sum.enabled,
 		bark_configured: bark_sum.configured,
 		bark_group: bark_sum.group,
+		bark_auto_read_sms: bark_sum.auto_read_sms,
+		bark_auto_read_mc: bark_sum.auto_read_missed_call,
 		bark_last_time: bark_sum.last_time,
 		bark_last_ok: bark_sum.last_ok,
 		bark_last_sender: bark_sum.last_sender,
@@ -2108,11 +2119,20 @@ if (ARGV[0] == '--sms-now') {
 	prev_sms_time = cur.sms_latest_time || '';
 	prev_sms_sig = `${prev_sms_cnt}|${prev_sms_time}|${cur.sms_latest_sender || ''}`;
 	poll_sms_summary();
-	system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
-	if (cached_slow.sms_count > 0) {
-		let sig = `${cached_slow.sms_count}|${cached_slow.sms_latest_time}|${cached_slow.sms_latest_sender}`;
-		fs.writefile('/tmp/u60-wake-sms', sig + '\n');
-		system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
+	let bcfg_now = json(read_first(BARK_CFG, '{}') || '{}') || {};
+	let defer_bark_now = !!(bcfg_now.enabled && length(trim('' + (bcfg_now.device_key || ''))) > 0 &&
+	                        (bcfg_now.auto_read_sms || bcfg_now.auto_delete_pushed));
+	if (defer_bark_now) {
+		system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
+	} else {
+		system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
+		if (cached_slow.sms_count > 0) {
+			let sig = `${cached_slow.sms_count}|${cached_slow.sms_latest_time}|${cached_slow.sms_latest_sender}`;
+			fs.writefile('/tmp/u60-wake-sms', sig + '\n');
+			system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
+		}
+		if (fs.access(BARK_CFG))
+			system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
 	}
 	if (cur.ok && cur.modem) {
 		let ur = calc_sms_unread();
