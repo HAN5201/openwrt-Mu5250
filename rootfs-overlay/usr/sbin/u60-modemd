@@ -1217,10 +1217,33 @@ function get_rev_chg_mode() {
 	return m;
 }
 
+function netdev_present(ifname) {
+	return fs.access(`/sys/class/net/${ifname}`) || (fs.readlink(`/sys/class/net/${ifname}`) != null);
+}
+
 function is_iface_up(ifname) {
-	let raw = replace(read_first(`/sys/class/net/${ifname}/flags`, '0x0'), /^0x/i, '');
-	let v = hex(raw);
-	return (v != null) && ((v & 1) != 0);
+	let fraw = fs.readfile(`/sys/class/net/${ifname}/flags`);
+	if (fraw != null) {
+		let raw = replace(trim(fraw), /^0x/i, '');
+		let v = hex(raw);
+		return (v != null) && ((v & 1) != 0);
+	}
+	if (fs.readlink(`/sys/class/net/${ifname}`) != null) {
+		let ltxt = sh(`ip link show dev ${ifname}`);
+		return !!match(ltxt, /<[^>]*\bUP\b/);
+	}
+	return false;
+}
+
+function read_proc_net_pkts(ifname) {
+	let raw = fs.readfile('/proc/net/dev') || '';
+	for (let ln in split(raw, '\n')) {
+		let m = match(ln, /^\s*([A-Za-z0-9_.-]+):\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)/);
+		if (m && m[1] == ifname) {
+			return { rx: +m[3], tx: +m[5] };
+		}
+	}
+	return null;
 }
 
 function is_gadget_usb(ifname) {
@@ -1233,7 +1256,12 @@ function is_gadget_usb0() {
 	return is_gadget_usb('usb0') || is_gadget_usb('usb1');
 }
 
+let cached_wifi = null;
+let force_wifi_refresh = true;
+let g_last_saved_bat_pct = -1;
+let g_prev_udc_state = '';
 let g_usb_had_brport = {};
+let g_usb_dangling_ok = {};
 
 function ensure_usb_lan_bridged() {
 	if (fs.access('/sys/class/net/br-lan') && !is_iface_up('br-lan')) {
@@ -1250,12 +1278,34 @@ function ensure_usb_lan_bridged() {
 	};
 	let w0_mac = lc(read_first('/sys/class/net/wlan0/address', ''));
 	let w2_mac = lc(read_first('/sys/class/net/wlan2/address', ''));
-	let has_ecm0 = fs.access('/sys/class/net/ecm0');
+	let has_ecm0 = netdev_present('ecm0');
 
 	for (let uif in ['usb0', 'usb1', 'ecm0', 'rndis0', 'ncm0']) {
-		if (!fs.access(`/sys/class/net/${uif}`)) continue;
+		if (!netdev_present(uif)) {
+			delete g_usb_dangling_ok[uif];
+			continue;
+		}
 		if ((uif == 'usb0' || uif == 'usb1') && !is_gadget_usb(uif)) continue;
-		let cur_mac = lc(read_first(`/sys/class/net/${uif}/address`, ''));
+		let sysfs_ok = fs.access(`/sys/class/net/${uif}`);
+		let in_br = sysfs_ok ? fs.access(`/sys/class/net/${uif}/brport`)
+		                     : (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
+		if (!sysfs_ok && in_br && g_usb_dangling_ok[uif]) {
+			g_usb_had_brport[uif] = true;
+			continue;
+		}
+
+		let cur_mac = '';
+		let is_up = false;
+		if (sysfs_ok) {
+			cur_mac = lc(read_first(`/sys/class/net/${uif}/address`, ''));
+			is_up = is_iface_up(uif);
+		} else {
+			let ltxt = sh(`ip link show dev ${uif}`);
+			let mm = match(ltxt, /link\/ether\s+([0-9a-fA-F:]{17})/);
+			if (mm) cur_mac = lc(mm[1]);
+			is_up = !!match(ltxt, /<[^>]*\bUP\b/);
+		}
+
 		let tgt_mac = (uif == 'usb0' && has_ecm0) ? `${usb_pfx}:fb` : (usb_mac_map[uif] || `${usb_pfx}:fe`);
 		let mac_bad = (cur_mac == '' || cur_mac == '00:00:00:00:00:00' ||
 		               cur_mac == br_mac ||
@@ -1263,35 +1313,48 @@ function ensure_usb_lan_bridged() {
 		               (w2_mac != '' && cur_mac == w2_mac));
 		if (mac_bad) {
 			system(`ip link set dev ${uif} down >/dev/null 2>&1; ip link set dev ${uif} address ${tgt_mac} >/dev/null 2>&1`);
+			is_up = false;
 		}
 		let lost_brport = false;
 		if (fs.access('/sys/class/net/br-lan')) {
-			if (!fs.access(`/sys/class/net/${uif}/brport`)) {
+			if (!in_br) {
 				lost_brport = !!g_usb_had_brport[uif];
 				system(`ip link set dev ${uif} master br-lan >/dev/null 2>&1`);
+				in_br = (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
 			}
-			if (fs.access(`/sys/class/net/${uif}/brport`))
+			if (in_br)
 				g_usb_had_brport[uif] = true;
 		}
-		if (!is_iface_up(uif)) {
+		if (!is_up) {
 			system(`ip link set dev ${uif} up >/dev/null 2>&1`);
+			is_up = true;
 		}
+		if (!sysfs_ok && in_br && is_up)
+			g_usb_dangling_ok[uif] = true;
+
 		// If netifd tore down br-lan & bounced an active CDC-NCM gadget interface, pulse UDC once
 		// so macOS AppleUSBNCMData re-negotiates SET_INTERFACE and never wedges DatagramOutputCount=0.
 		if (lost_brport && (uif == 'usb0' || uif == 'usb1' || uif == 'ncm0') &&
 		    !fs.access('/tmp/usb_bind_in_progress') &&
 		    read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
+			delete g_usb_dangling_ok[uif];
 			system(`(echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${uif} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
 		}
 	}
 }
 
 function check_usb_in_pipe_stall(now_s) {
+	let udc_st = read_first('/sys/class/udc/a600000.dwc3/state', '');
 	let act_if = '';
 	for (let uif in ['usb0', 'usb1', 'ecm0', 'rndis0', 'ncm0']) {
-		if (!fs.access(`/sys/class/net/${uif}`)) continue;
+		if (!netdev_present(uif)) continue;
 		if ((uif == 'usb0' || uif == 'usb1') && !is_gadget_usb(uif)) continue;
-		if (is_iface_up(uif) && read_num(`/sys/class/net/${uif}/carrier`, 0) > 0) {
+		if (fs.access(`/sys/class/net/${uif}`)) {
+			if (is_iface_up(uif) && read_num(`/sys/class/net/${uif}/carrier`, 0) > 0) {
+				act_if = uif;
+				break;
+			}
+		} else if (udc_st == 'configured' && fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null) {
 			act_if = uif;
 			break;
 		}
@@ -1301,8 +1364,16 @@ function check_usb_in_pipe_stall(now_s) {
 		g_usb_stall_strikes = 0;
 		return;
 	}
-	let rx_p = read_num(`/sys/class/net/${act_if}/statistics/rx_packets`, 0);
-	let tx_p = read_num(`/sys/class/net/${act_if}/statistics/tx_packets`, 0);
+	let rx_p = 0, tx_p = 0;
+	if (fs.access(`/sys/class/net/${act_if}/statistics/rx_packets`)) {
+		rx_p = read_num(`/sys/class/net/${act_if}/statistics/rx_packets`, 0);
+		tx_p = read_num(`/sys/class/net/${act_if}/statistics/tx_packets`, 0);
+	} else {
+		let pk = read_proc_net_pkts(act_if);
+		if (!pk) return;
+		rx_p = pk.rx;
+		tx_p = pk.tx;
+	}
 	if (g_usb_stat_if != act_if || rx_p < g_usb_prev_rx || tx_p < g_usb_prev_tx) {
 		g_usb_stat_if = act_if;
 		g_usb_prev_rx = rx_p;
@@ -1385,6 +1456,13 @@ function manage_usb_typec_and_lan() {
 	let has_partner = fs.access('/sys/class/typec/port0/port0-partner') || is_otg || usb_on || cc_att || udc_act;
 	g_has_usb_partner = has_partner;
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
+		if (g_prev_usb_partner !== null && g_prev_usb_partner !== has_partner) {
+			force_wifi_refresh = true;
+		}
+		if (udc_state != g_prev_udc_state) {
+			g_prev_udc_state = udc_state;
+			force_wifi_refresh = true;
+		}
 		if (g_prev_usb_partner === false && has_partner && !fs.access('/tmp/u60-screen.awake')) {
 			fs.writefile('/tmp/u60-wake-usb', '' + now_s);
 			system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
@@ -1407,7 +1485,7 @@ function manage_usb_typec_and_lan() {
 				break;
 			}
 		}
-		let has_net = is_gadget_usb0() || fs.access('/sys/class/net/ecm0') || fs.access('/sys/class/net/rndis0') || fs.access('/sys/class/net/ncm0');
+		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0') || netdev_present('ncm0');
 		let f1_tgt = (gbase != '') ? sh(`readlink ${gbase}/g1/configs/c.1/f1 2>/dev/null`) : '';
 		let force_ecm = fs.access('/data/openwrt-custom/state/usb_force_ecm');
 		let force_rndis = fs.access('/data/openwrt-custom/state/usb_force_rndis');
@@ -1542,7 +1620,7 @@ function manage_usb_typec_and_lan() {
 				if (fs.access('/sys/class/usb_role/a600000.ssusb-role-switch/role')) {
 					fs.writefile('/sys/class/usb_role/a600000.ssusb-role-switch/role', 'device\n');
 				}
-				system('(sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ]; then echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; fi; for i in usb0 usb1 ecm0 rndis0 ncm0; do [ -d "/sys/class/net/$i" ] && ip link set dev "$i" master br-lan up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &');
+				system('(sleep 1; st="$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)"; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; if [ "$st" != "configured" ] && [ -n "$udc" ]; then echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; fi; for i in usb0 usb1 ecm0 rndis0 ncm0; do { [ -d "/sys/class/net/$i" ] || [ -L "/sys/class/net/$i" ]; } && ip link set dev "$i" master br-lan up 2>/dev/null; done) </dev/null >/dev/null 2>&1 &');
 			}
 		}
 		let settle_s = is_otg ? 0 : 2;
@@ -1556,10 +1634,6 @@ function manage_usb_typec_and_lan() {
 	ensure_usb_lan_bridged();
 	check_usb_in_pipe_stall(now_s);
 }
-
-let cached_wifi = null;
-let force_wifi_refresh = true;
-let g_last_saved_bat_pct = -1;
 
 function has_any_active_wakelock() {
 	if (length(read_first('/sys/power/wake_lock', '')) > 0)
@@ -2236,7 +2310,7 @@ while (true) {
 		if (fs.access('/data/openwrt-custom/state/bark.json'))
 			system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
 	} else if (!ui_active) {
-		if (!g_wifi_idle_sleeping && (now_s - g_last_eco_wifi_s) >= 15) {
+		if ((!g_wifi_idle_sleeping || g_has_usb_partner) && (now_s - g_last_eco_wifi_s) >= 15) {
 			g_last_eco_wifi_s = now_s;
 			force_wifi_refresh = true;
 		}

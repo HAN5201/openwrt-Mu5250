@@ -51,7 +51,7 @@ enslave_usb_netdevs() {
 	[ -d /sys/class/net/br-lan ] || return 0
 	ip link set dev br-lan up 2>/dev/null || :
 	for uif in usb0 usb1 ecm0 rndis0 ncm0; do
-		[ -d "/sys/class/net/$uif" ] || continue
+		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
 		case "$uif" in
 			usb0|usb1)
 				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"

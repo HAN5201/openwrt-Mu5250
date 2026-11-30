@@ -246,14 +246,14 @@ ensure_openwrt_usb_gadget() {
 			klog "Configuring USB Gadget composition ${_want_vid}:${_want_pid} (${_want_fn})"
 			from_adb="y" /sbin/usb/compositions/usb_switch "$_want_vid" "$_want_pid" "$_want_fn" "$_usb_ser" >/dev/null 2>&1 || :
 			for _u in 1 2 3 4 5; do
-				([ -d /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ] || [ -d /sys/class/net/ecm0 ] || [ -d /sys/class/net/rndis0 ]) && break
+				([ -d /sys/class/net/usb0 ] || [ -L /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ] || [ -L /sys/class/net/usb1 ] || [ -d /sys/class/net/ecm0 ] || [ -L /sys/class/net/ecm0 ] || [ -d /sys/class/net/rndis0 ] || [ -L /sys/class/net/rndis0 ]) && break
 				sleep 1
 			done
 		fi
 	fi
 
 	for _uif in usb0 usb1 ecm0 rndis0 ncm0; do
-		if [ -d "/sys/class/net/$_uif" ]; then
+		if [ -d "/sys/class/net/$_uif" ] || [ -L "/sys/class/net/$_uif" ]; then
 			case "$_uif" in
 				usb0|usb1)
 					case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
@@ -500,7 +500,7 @@ fi
 
 # Ensure USB Ethernet interfaces are enslaved to br-lan if plugged in
 for _uif in usb0 usb1 ecm0 rndis0 ncm0; do
-	if [ -d "/sys/class/net/$_uif" ]; then
+	if [ -d "/sys/class/net/$_uif" ] || [ -L "/sys/class/net/$_uif" ]; then
 		case "$_uif" in
 			usb0|usb1)
 				case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
