@@ -130,6 +130,72 @@ insmod_ko sitronix-ts.ko
 insmod_ko btpower.ko
 [ -w /sys/power/wake_unlock ] && echo "dummy_vote_for_reboot" > /sys/power/wake_unlock 2>/dev/null || :
 
+# Off-Mode Battery Charging Gate:
+# When woken by USB VBUS while powered off (or powered off with USB attached), decide-boot.sh sets
+# /tmp/.u60-offmode-charger and starts `u60-bootsplash --charger`. Keep Wi-Fi unloaded, USB UDC unbound,
+# OpenWrt procd stopped, and cellular RF in low-power (airplane) mode while ADSP qti_battery_charger
+# charges the battery quietly. If the user holds Power (>=1.2s), u60-bootsplash writes
+# /tmp/.u60-charger-poweron and seamlessly transitions into the OpenWrt boot splash right here!
+run_host_qmicli() {
+	if [ -x "$ROOTFS/usr/bin/qmicli" ] && [ -x "$ROOTFS/lib/ld-musl-aarch64.so.1" ]; then
+		"$ROOTFS/lib/ld-musl-aarch64.so.1" --library-path "$ROOTFS/usr/lib:$ROOTFS/lib" "$ROOTFS/usr/bin/qmicli" "$@" >/dev/null 2>&1 || :
+	elif command -v qmicli >/dev/null 2>&1; then
+		qmicli "$@" >/dev/null 2>&1 || :
+	fi
+}
+
+if [ -f /tmp/.u60-offmode-charger ] || [ -f /tmp/.u60-charger-poweron ]; then
+	_chg_mode="$(cat /tmp/.u60-offmode-charger 2>/dev/null || cat "$STATE_DIR/boot_mode" 2>/dev/null || echo persistent)"
+	if [ -f /tmp/.u60-offmode-charger ]; then
+		klog "Entering quiet off-mode USB battery charging (Wi-Fi/5G RF off; hold Power key to boot OpenWrt)"
+		[ -d /sys/kernel/config/usb_gadget ] || mount -t configfs none /sys/kernel/config 2>/dev/null || :
+		if [ -x "$ROOTFS/usr/libexec/u60-usb-switch.sh" ] && [ -f /sbin/usb/compositions/usb_switch ]; then
+			umount /sbin/usb/compositions/usb_switch 2>/dev/null || :
+			mount --bind "$ROOTFS/usr/libexec/u60-usb-switch.sh" /sbin/usb/compositions/usb_switch 2>/dev/null || :
+		fi
+		echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :
+		echo powersave > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || :
+		_rf_lpm_done=0
+		while [ -f /tmp/.u60-offmode-charger ]; do
+			[ -f /tmp/.u60-charger-poweron ] && break
+			[ -f /tmp/.u60-charger-poweroff ] && exit 0
+			if [ "$_rf_lpm_done" = "0" ] && [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null || :)" = "running" ]; then
+				run_host_qmicli -d qrtr://3 --dms-set-operating-mode=low-power
+				_rf_lpm_done=1
+			fi
+			_bspid="$(cat /tmp/.u60-bootsplash.pid 2>/dev/null || :)"
+			if [ -z "$_bspid" ] || ! kill -0 "$_bspid" 2>/dev/null; then
+				[ -f /tmp/.u60-charger-poweron ] && break
+				[ -f /tmp/.u60-charger-poweroff ] && exit 0
+				for _bs in "$CUSTOM_BASE/bin/u60-bootsplash" "$ROOTFS/usr/sbin/u60-bootsplash"; do
+					if [ -x "$_bs" ]; then
+						"$_bs" --charger >/dev/null 2>&1 </dev/null &
+						echo "$!" > /tmp/.u60-bootsplash.pid 2>/dev/null || :
+						break
+					fi
+				done
+			fi
+			sleep 1
+		done
+		[ -f /tmp/.u60-charger-poweroff ] && exit 0
+		echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || :
+	fi
+
+	rm -f /tmp/.u60-offmode-charger /tmp/.u60-charger-poweron
+	klog "Power-key hold detected from off-mode charger -> resuming OpenWrt 25.12.6 boot!"
+	run_host_qmicli -d qrtr://3 --dms-set-operating-mode=online
+	if [ "$_chg_mode" = "once" ]; then
+		echo "stock" > "$STATE_DIR/boot_mode"
+		echo "STARTING_ONCE" > "$STATE_DIR/last_boot_status"
+	else
+		_cfails="$(cat "$STATE_DIR/boot_fail_count" 2>/dev/null || echo 0)"
+		case "$_cfails" in ''|*[!0-9]*) _cfails=0 ;; esac
+		echo "$((_cfails + 1))" > "$STATE_DIR/boot_fail_count"
+		echo "STARTING_PERSISTENT (from_charger)" > "$STATE_DIR/last_boot_status"
+	fi
+	sync
+fi
+
 mac_2g="$(uci -q get wireless.main_2g.macaddr 2>/dev/null | tr 'A-F' 'a-f' || :)"
 mac_5g="$(uci -q get wireless.main_5g.macaddr 2>/dev/null | tr 'A-F' 'a-f' || :)"
 [ -n "$mac_2g" ] || mac_2g="02:52:50:00:01:fe"

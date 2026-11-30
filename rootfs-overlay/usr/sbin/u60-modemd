@@ -1559,6 +1559,7 @@ function manage_usb_typec_and_lan() {
 
 let cached_wifi = null;
 let force_wifi_refresh = true;
+let g_last_saved_bat_pct = -1;
 
 function has_any_active_wakelock() {
 	if (length(read_first('/sys/power/wake_lock', '')) > 0)
@@ -1652,6 +1653,10 @@ function build_full_state(ui_active) {
 
 	// Power & Thermal (compatible with Charging, OTG Reverse Power, Direct Bypass Power, and Battery Discharge)
 	let bat_pct = read_num('/sys/class/power_supply/battery/capacity', 100);
+	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now' && bat_pct >= 1 && bat_pct <= 100 && bat_pct != g_last_saved_bat_pct) {
+		g_last_saved_bat_pct = bat_pct;
+		fs.writefile('/data/openwrt-custom/state/last_battery_pct', bat_pct + '\n');
+	}
 	let bat_st  = read_first('/sys/class/power_supply/battery/status', 'Unknown');
 	let v_uv    = read_num('/sys/class/power_supply/battery/voltage_now', 4200000);
 	let i_ua    = read_num('/sys/class/power_supply/battery/current_now', 0);

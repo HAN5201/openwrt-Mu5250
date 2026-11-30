@@ -8,6 +8,13 @@ LOG_FILE="/tmp/usb.log"
 G1="/sys/kernel/config/usb_gadget/g1"
 SYMLINK_F1="$G1/configs/c.1/f1"
 
+# During quiet off-mode USB battery charging, keep USB Gadget UDC unbound so connected hosts
+# only supply clean VBUS power without enumerating an unconfigured NIC or 0x0016 diag port.
+if [ -f /tmp/.u60-offmode-charger ] || [ -f /proc/1/root/tmp/.u60-offmode-charger ]; then
+	echo "" > "$G1/UDC" 2>/dev/null || :
+	exit 0
+fi
+
 USB_DEV_PFX=""
 USB_HOST_PFX=""
 USB_SERIAL=""
