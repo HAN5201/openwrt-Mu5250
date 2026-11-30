@@ -1,0 +1,19 @@
+{
+  "name": "ZTE U60 Pro 控制台",
+  "short_name": "U60 Pro",
+  "description": "ZTE U60 Pro 蜂窝基带 · 邻区监测 · Wi-Fi 7 · OpenClash 移动管理控制台",
+  "start_url": "/u60/",
+  "scope": "/u60/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "icons": [
+    {
+      "src": "/u60/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

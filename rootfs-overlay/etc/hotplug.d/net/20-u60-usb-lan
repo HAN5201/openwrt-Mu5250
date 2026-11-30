@@ -1,0 +1,58 @@
+#!/bin/sh
+# Auto-bridge dynamic USB gadget network interfaces for Mac (ECM/NCM),
+# Windows (RNDIS/NCM), iPhone (ECM/NCM), and Android (ECM/RNDIS/NCM),
+# including OTG reverse-charging (对外放电 + PD DR_Swap) hotplug events.
+
+case "$INTERFACE" in
+	ecm0|rndis0|ncm0|usb0|usb1)
+		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			case "$INTERFACE" in
+				usb0|usb1)
+					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
+					case "$devpath" in *xhci*) exit 0 ;; esac
+					;;
+			esac
+			if [ -d "/sys/class/net/$INTERFACE" ]; then
+				USB_DEV_PFX=""
+				[ -f /tmp/.u60-usb-ids ] && . /tmp/.u60-usb-ids 2>/dev/null || :
+				bmac="$(tr 'A-F' 'a-f' < /sys/class/net/br-lan/address 2>/dev/null || echo "02:52:50:00:01:fe")"
+				if [ -z "$USB_DEV_PFX" ]; then
+					_m1="${bmac%%:*}"; _r="${bmac#*:}"
+					_m2="${_r%%:*}";   _r="${_r#*:}"
+					_m3="${_r%%:*}";   _r="${_r#*:}"
+					_m4="${_r%%:*}";   _r="${_r#*:}"
+					_m5="${_r%%:*}"
+					_d5="$(printf '%02x' $(( (0x${_m5:-01} + 1) & 0xff )) 2>/dev/null || echo 02)"
+					USB_DEV_PFX="${_m1:-02}:${_m2:-52}:${_m3:-50}:${_m4:-00}:${_d5}"
+				fi
+				case "$INTERFACE" in
+					ecm0)      tmac="${USB_DEV_PFX}:fe" ;;
+					rndis0)    tmac="${USB_DEV_PFX}:fd" ;;
+					ncm0|usb1) tmac="${USB_DEV_PFX}:fc" ;;
+					*)
+						if [ -d /sys/class/net/ecm0 ]; then
+							tmac="${USB_DEV_PFX}:fb"
+						else
+							tmac="${USB_DEV_PFX}:fe"
+						fi
+						;;
+				esac
+				cmac="$(tr 'A-F' 'a-f' < "/sys/class/net/$INTERFACE/address" 2>/dev/null || :)"
+				if [ ! -L "/sys/class/net/$INTERFACE/master" ] && { [ -z "$cmac" ] || [ "$cmac" = "$bmac" ] || [ "$cmac" = "00:00:00:00:00:00" ]; }; then
+					ip link set dev "$INTERFACE" down 2>/dev/null || :
+					ip link set dev "$INTERFACE" address "$tmac" 2>/dev/null || :
+				fi
+				if [ -d /sys/class/net/br-lan ] && [ ! -L "/sys/class/net/$INTERFACE/master" ]; then
+					ip link set dev "$INTERFACE" master br-lan 2>/dev/null || :
+				fi
+				ip link set dev "$INTERFACE" txqueuelen 2000 2>/dev/null || :
+				ip link set dev "$INTERFACE" up 2>/dev/null || :
+				for rxq in /sys/class/net/$INTERFACE/queues/rx-*; do
+					[ -d "$rxq" ] || continue
+					echo d > "$rxq/rps_cpus" 2>/dev/null || :
+					echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || :
+				done
+			fi
+		fi
+		;;
+esac

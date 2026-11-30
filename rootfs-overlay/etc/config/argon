@@ -1,0 +1,12 @@
+config global
+	option login_style 'classic'
+	option primary '#4f46e5'
+	option dark_primary '#6366f1'
+	option dark_primary_mode 'custom'
+	option dark_glass_mode 'inherit'
+	option blur '12'
+	option blur_dark '14'
+	option transparency '0.65'
+	option transparency_dark '0.6'
+	option mode 'normal'
+	option online_wallpaper 'none'

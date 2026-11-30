@@ -1,0 +1,6 @@
+[
+	[ "if",
+		[ "eq", "SUBSYSTEM", "net" ],
+		[ "exec", "/sbin/hotplug-call", "net" ]
+	]
+]

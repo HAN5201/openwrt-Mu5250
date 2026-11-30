@@ -1,0 +1,1582 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-or-later
+// u60-wifi-mgr: Tri-Band Wi-Fi 7 (2.4G / 5G / 6G 320MHz EHT) + Country Code + TX Power Manager
+//               for ZTE U60 Pro (Qualcomm FastConnect 7800 / WCN7851 Dual-MAC)
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+const HAPD_DIR   = '/var/run/hostapd-u60';
+const QR_TXT     = '/tmp/u60-wifi-qr.txt';
+const REP_STATE  = '/tmp/run/u60-repeater.json';
+const SAVED_FILE = '/data/openwrt-custom/state/wifi-repeater-saved.json';
+const NFC_FILE   = '/data/openwrt-custom/state/nfc.json';
+const QMI_DIAG   = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
+
+function sh(cmd) {
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return '';
+	let out = p.read('all') || '';
+	p.close();
+	return trim(out);
+}
+
+function sh_rc(cmd) {
+	return system(cmd + ' >/dev/null 2>&1');
+}
+
+function sq_arg(v) {
+	return "'" + replace('' + (v ?? ''), "'", "'\\''") + "'";
+}
+
+function load_nfc_cfg() {
+	let j = json(fs.readfile(NFC_FILE) || '{}') || {};
+	return { enabled: !!j.enabled };
+}
+
+function save_nfc_cfg(en) {
+	sh_rc('mkdir -p /data/openwrt-custom/state');
+	let obj = { enabled: !!en, updated_at: time() };
+	fs.writefile(NFC_FILE + '.tmp', sprintf('%J\n', obj));
+	fs.rename(NFC_FILE + '.tmp', NFC_FILE);
+	return obj;
+}
+
+function sync_nfc_tag(cfg) {
+	let nfc = load_nfc_cfg();
+	let r5 = cfg.radios['5g'], r2 = cfg.radios['2g'];
+	let any_ap = (r5 && r5.enabled) || (r2 && r2.enabled);
+	if (!nfc.enabled || !any_ap) {
+		return json(sh(`${QMI_DIAG} nfc-set 0`) || '{}') || { ok: false };
+	}
+	// Prefer 5G credentials, else 2.4G (Android WSC universal compatibility)
+	let r = (r5 && r5.enabled) ? r5 : r2;
+	let cmd = `${QMI_DIAG} nfc-set 1 ${sq_arg(r.ssid)} ${sq_arg(r.encryption || 'sae-mixed')} ${sq_arg(r.key || '')}`;
+	return json(sh(cmd) || '{}') || { ok: false };
+}
+
+function hex_encode_str(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++)
+		out += sprintf('%02x', ord(s, i));
+	return out;
+}
+
+function decode_iw_ssid(raw) {
+	if (!raw) return '';
+	let bytes = '';
+	let i = 0, n = length(raw);
+	while (i < n) {
+		if (substr(raw, i, 2) == '\\x' && i + 3 < n) {
+			let hv = hex(substr(raw, i + 2, 2));
+			if (hv != null) {
+				bytes += chr(hv);
+				i += 4;
+				continue;
+			}
+		} else if (substr(raw, i, 2) == '\\\\') {
+			bytes += '\\';
+			i += 2;
+			continue;
+		}
+		bytes += substr(raw, i, 1);
+		i++;
+	}
+	return bytes;
+}
+
+function load_saved_nets() {
+	let txt = fs.readfile(SAVED_FILE);
+	if (!txt) return [];
+	let arr = json(txt);
+	return (type(arr) == 'array') ? arr : [];
+}
+
+function save_net_profile(prof) {
+	if (!prof || !prof.ssid) return;
+	let arr = load_saved_nets();
+	let next = [ {
+		ssid: prof.ssid,
+		bssid: prof.bssid || '',
+		encryption: prof.encryption || 'sae-mixed',
+		key: prof.key || ''
+	} ];
+	for (let it in arr) {
+		if (it && it.ssid && it.ssid != prof.ssid && length(next) < 16)
+			push(next, it);
+	}
+	sh_rc('mkdir -p /data/openwrt-custom/state');
+	fs.writefile(SAVED_FILE + '.tmp', sprintf('%J\n', next));
+	fs.rename(SAVED_FILE + '.tmp', SAVED_FILE);
+}
+
+function forget_net_profile(ssid) {
+	let arr = load_saved_nets();
+	let next = [];
+	for (let it in arr) {
+		if (it && it.ssid && it.ssid != ssid)
+			push(next, it);
+	}
+	sh_rc('mkdir -p /data/openwrt-custom/state');
+	fs.writefile(SAVED_FILE + '.tmp', sprintf('%J\n', next));
+	fs.rename(SAVED_FILE + '.tmp', SAVED_FILE);
+	return next;
+}
+
+function get_phy() {
+	let entries = fs.lsdir('/sys/class/ieee80211');
+	return (entries && length(entries) > 0) ? entries[0] : 'phy0';
+}
+
+function compute_6g_seg0(ch, htmode) {
+	ch = int(ch) || 37;
+	if (htmode == 'EHT320') {
+		// 6 GHz 320 MHz center channels (IEEE 802.11be op_class 137): 31, 63, 95, 127, 159, 191
+		if (ch <= 61) return 31;
+		if (ch <= 93) return 63;
+		if (ch <= 125) return 95;
+		if (ch <= 157) return 127;
+		if (ch <= 189) return 159;
+		return 191;
+	}
+	if (htmode == 'EHT160' || htmode == 'HE160') {
+		if (ch <= 29) return 15;
+		if (ch <= 61) return 47;
+		if (ch <= 93) return 79;
+		if (ch <= 125) return 111;
+		if (ch <= 157) return 143;
+		if (ch <= 189) return 175;
+		return 207;
+	}
+	// 80 MHz
+	if (ch <= 13) return 7;
+	if (ch <= 29) return 23;
+	if (ch <= 45) return 39;
+	if (ch <= 61) return 55;
+	if (ch <= 77) return 71;
+	if (ch <= 93) return 87;
+	if (ch <= 109) return 103;
+	if (ch <= 125) return 119;
+	if (ch <= 141) return 135;
+	if (ch <= 157) return 151;
+	if (ch <= 173) return 167;
+	if (ch <= 189) return 183;
+	if (ch <= 205) return 199;
+	return 215;
+}
+
+function normalize_5g_channel(ch, htmode) {
+	ch = int(ch) || 36;
+	if (htmode == 'EHT160' || htmode == 'HE160') {
+		// U60 Pro B31 regdb disables Ch 169..177, so Ch 149..165 CANNOT form 160 MHz!
+		// Only U-NII-1/2A (36..64 -> seg0=50) or U-NII-2C (100..128 -> seg0=114) are valid 160 MHz blocks.
+		if ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128))
+			return ch;
+		return 36;
+	}
+	return ch;
+}
+
+function compute_5g_seg0(ch, htmode) {
+	ch = normalize_5g_channel(ch, htmode);
+	if (htmode == 'EHT160' || htmode == 'HE160') {
+		if (ch >= 100 && ch <= 128) return 114;
+		return 50;
+	}
+	if (htmode == 'EHT20' || htmode == 'HT20') {
+		return ch;
+	}
+	if (htmode == 'EHT40' || htmode == 'HT40') {
+		let plus = (((ch - 36) / 4) % 2 == 0);
+		return plus ? (ch + 2) : (ch - 2);
+	}
+	if (ch >= 36 && ch <= 48) return 42;
+	if (ch >= 52 && ch <= 64) return 58;
+	if (ch >= 100 && ch <= 112) return 106;
+	if (ch >= 116 && ch <= 128) return 122;
+	if (ch >= 132 && ch <= 144) return 138;
+	return 155;
+}
+
+const IDLE_SLEEP_FILE = '/tmp/u60-wifi-idle-sleep';
+const IDLE_SINCE_FILE = '/tmp/u60-wifi-idle-since';
+
+function load_cfg() {
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	let g = ctx.get_all('u60_wifi', 'global') || {};
+	let r2 = ctx.get_all('u60_wifi', 'radio_2g') || {};
+	let r5 = ctx.get_all('u60_wifi', 'radio_5g') || {};
+	let r6 = ctx.get_all('u60_wifi', 'radio_6g') || {};
+	let rp = ctx.get_all('u60_wifi', 'repeater') || {};
+	let idle_raw = g.idle_off_min;
+	let idle_off_min = (idle_raw != null && idle_raw != '') ? int(idle_raw) : 10;
+	if (idle_off_min < 0) idle_off_min = 0;
+	return {
+		country_code: g.country_code || 'US',
+		prefer_pair: g.prefer_pair || '2g_5g',
+		idle_off_min,
+		idle_sleeping: !!fs.access(IDLE_SLEEP_FILE),
+		repeater: {
+			enabled: (rp.enabled ?? '0') == '1',
+			ssid: rp.ssid || '',
+			bssid: rp.bssid || '',
+			key: rp.key || '',
+			encryption: rp.encryption || 'sae-mixed',
+			ap_band: rp.ap_band || '5g',
+			metric: int(rp.metric || 5),
+			custom_dns: rp.custom_dns || ''
+		},
+		radios: {
+			'2g': {
+				enabled: (r2.enabled ?? '1') == '1',
+				ssid: r2.ssid || 'ZTE_U60Pro',
+				key: r2.key || '12345678',
+				encryption: r2.encryption || 'sae-mixed',
+				channel: int(r2.channel || 11),
+				htmode: r2.htmode || 'EHT40',
+				txpower: int(r2.txpower || 23),
+				hidden: (r2.hidden ?? '0') == '1'
+			},
+			'5g': {
+				enabled: (r5.enabled ?? '1') == '1',
+				ssid: r5.ssid || 'ZTE_U60Pro',
+				key: r5.key || '12345678',
+				encryption: r5.encryption || 'sae-mixed',
+				channel: normalize_5g_channel(r5.channel || 36, r5.htmode || 'EHT80'),
+				htmode: r5.htmode || 'EHT80',
+				txpower: int(r5.txpower || 22),
+				hidden: (r5.hidden ?? '0') == '1'
+			},
+			'6g': {
+				enabled: (r6.enabled ?? '0') == '1',
+				ssid: r6.ssid || 'ZTE_U60Pro_6G',
+				key: r6.key || '12345678',
+				encryption: 'sae', // IEEE 802.11ax/be mandates WPA3-SAE + PMF on 6 GHz
+				channel: int(r6.channel || 37),
+				htmode: r6.htmode || 'EHT320',
+				txpower: int(r6.txpower || 20),
+				pwr_type: int(r6.pwr_type || 0),
+				hidden: (r6.hidden ?? '0') == '1'
+			}
+		}
+	};
+}
+
+function normalize_6g_psc_channel(ch, country) {
+	ch = int(ch) || 37;
+	// Valid 6 GHz Preferred Scanning Channels (PSC): 5, 21, 37, 53, 69, 85 (U-NII-5, HK+US universal)
+	// and 101, 117, 133, 149, 165, 181, 197, 213 (US only; invisible to HK devices!).
+	// Default non-PSC channels to PSC 37 (6135 MHz) so Apple/Android PSC scans always hit it.
+	let u5_pscs = [5, 21, 37, 53, 69, 85];
+	let all_pscs = [5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213];
+	let allowed = (country == 'HK' || country == 'JP' || country == 'TW' || country == 'SG') ? u5_pscs : all_pscs;
+	if (index(allowed, ch) >= 0) return ch;
+	return 37;
+}
+
+function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) {
+	let lines = [
+		`driver=nl80211`,
+		`interface=${iface}`,
+		`bridge=br-lan`,
+		`ctrl_interface=/var/run/hostapd`,
+		`ssid=${r.ssid}`,
+		`ignore_broadcast_ssid=${r.hidden ? 1 : 0}`,
+		`wmm_enabled=1`,
+		`utf8_ssid=1`,
+		`dtim_period=1`,
+		`send_probe_response=0`,
+		`owe_ptk_workaround=1`,
+		`auth_algs=1`,
+		`bss_transition=1`
+	];
+
+	if (band == '2g') {
+		push(lines,
+			`country_code=${country}`,
+			'ieee80211d=1',
+			'hw_mode=g',
+			'ht2040_coex_disable=1',
+			'obss_interval=0',
+			`channel=${r.channel || 11}`,
+			'ieee80211n=1',
+			'ieee80211ac=1',
+			'ieee80211ax=1',
+			'ieee80211be=1',
+			'he_su_beamformer=1',
+			'he_su_beamformee=1',
+			'he_mu_beamformer=1',
+			'eht_su_beamformer=1',
+			'eht_su_beamformee=1',
+			'eht_mu_beamformer=1');
+		if (r.htmode == 'EHT40' || r.htmode == 'HT40') {
+			push(lines, (r.channel >= 7) ? 'ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]');
+		} else {
+			push(lines, 'ht_capab=[SHORT-GI-20]');
+		}
+	} else if (band == '5g') {
+		// WCN7851 qcacld-3.0 STA+SAP rule: 160 MHz on 5 GHz spans DFS channels (52..64 / 100..128),
+		// causing sapdfs lock ("Set channel with CSA IE failed, can't allow STA"). Cap to non-DFS EHT80 in WISP mode.
+		let eff_ht = (rep_on && (r.htmode == 'EHT160' || r.htmode == 'HE160')) ? 'EHT80' : (r.htmode || 'EHT80');
+		let ch = normalize_5g_channel(r.channel || 36, eff_ht);
+		if (rep_on && ch >= 52 && ch <= 144) ch = 36;
+		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
+		let is40  = (eff_ht == 'EHT40' || eff_ht == 'HT40');
+		let is20  = (eff_ht == 'EHT20' || eff_ht == 'HT20');
+		let cw = is160 ? 2 : ((is40 || is20) ? 0 : 1);
+		let seg0 = compute_5g_seg0(ch, eff_ht);
+		// 5 GHz 160 MHz (Ch 36..64 or 100..128) spans DFS channels; country_code + ieee80211d + ieee80211h
+		// are required so Qualcomm hostapd completes DFS CAC -> state=ENABLED instead of stalling in UNINITIALIZED.
+		push(lines,
+			`country_code=${country}`,
+			'ieee80211d=1');
+		if (!rep_on) push(lines, 'ieee80211h=1');
+		push(lines,
+			'hw_mode=a',
+			'ht2040_coex_disable=1',
+			'obss_interval=0',
+			`channel=${ch}`,
+			'ieee80211n=1',
+			'ieee80211ac=1',
+			'ieee80211ax=1',
+			'ieee80211be=1');
+		if (!is20) {
+			let plus = (((ch - 36) / 4) % 2 == 0);
+			push(lines, plus ? 'ht_capab=[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40-][HT40+][SHORT-GI-20][SHORT-GI-40]');
+		} else {
+			push(lines, 'ht_capab=[SHORT-GI-20]');
+		}
+		push(lines, is160
+			? 'vht_capab=[MAX-MPDU-11454][VHT160][RXLDPC][SHORT-GI-80][SHORT-GI-160][TX-STBC-2BY1][RX-STBC-1][SU-BEAMFORMER][SU-BEAMFORMEE][MAX-A-MPDU-LEN-EXP7]'
+			: 'vht_capab=[MAX-MPDU-11454][RXLDPC][SHORT-GI-80][TX-STBC-2BY1][RX-STBC-1][SU-BEAMFORMER][SU-BEAMFORMEE][MAX-A-MPDU-LEN-EXP7]');
+		push(lines,
+			'he_su_beamformer=1',
+			'he_su_beamformee=1',
+			'he_mu_beamformer=1',
+			'eht_su_beamformer=1',
+			'eht_su_beamformee=1',
+			'eht_mu_beamformer=1',
+			`vht_oper_chwidth=${cw}`,
+			`he_oper_chwidth=${cw}`,
+			`eht_oper_chwidth=${cw}`,
+			`vht_oper_centr_freq_seg0_idx=${seg0}`,
+			`he_oper_centr_freq_seg0_idx=${seg0}`,
+			`eht_oper_centr_freq_seg0_idx=${seg0}`);
+	} else if (band == '6g') {
+		let ch = normalize_6g_psc_channel(r.channel || 37, country);
+		// WCN7851 hardware rule: 320 MHz requires both baseband pipes (standalone 6G only).
+		// Whenever a 2nd radio (2.4G/5G AP or WISP STA) is active concurrently, WCN7851 caps each MAC at 160 MHz.
+		let eff_ht = colocated && (r.htmode == 'EHT320') ? 'EHT160' : (r.htmode || 'EHT320');
+		let is320 = (eff_ht == 'EHT320');
+		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
+		let op_class = is320 ? 137 : (is160 ? 134 : 133);
+		let seg0 = compute_6g_seg0(ch, eff_ht);
+		push(lines,
+			`country_code=${country}`,
+			'ieee80211d=1',
+			'hw_mode=a',
+			'country3=0x49',
+			`op_class=${op_class}`,
+			`channel=${ch}`,
+			'ieee80211ax=1',
+			'ieee80211be=1',
+			`he_6ghz_reg_pwr_type=${r.pwr_type || 0}`,
+			'he_6ghz_max_mpdu=2',
+			'he_6ghz_max_ampdu_len_exp=7',
+			'he_su_beamformer=1',
+			'he_su_beamformee=1',
+			'he_mu_beamformer=1',
+			'eht_su_beamformer=1',
+			'eht_su_beamformee=1',
+			'eht_mu_beamformer=1');
+		if (is320) {
+			push(lines,
+				'he_oper_chwidth=4',
+				`he_oper_centr_freq_seg0_idx=${seg0}`,
+				'eht_oper_chwidth=4',
+				`eht_oper_centr_freq_seg0_idx=${seg0}`);
+		} else {
+			push(lines,
+				`he_oper_chwidth=${is160 ? 2 : 1}`,
+				`he_oper_centr_freq_seg0_idx=${seg0}`,
+				`eht_oper_chwidth=${is160 ? 2 : 1}`,
+				`eht_oper_centr_freq_seg0_idx=${seg0}`);
+		}
+	}
+
+	let enc = (band == '6g') ? 'sae' : (r.encryption || 'sae-mixed');
+	if (enc == 'none' && band != '6g') {
+		push(lines, 'wpa=0', 'beacon_prot=0');
+	} else if (enc == 'sae') {
+		push(lines,
+			'wpa=2',
+			'wpa_key_mgmt=SAE',
+			'wpa_pairwise=CCMP',
+			'rsn_pairwise=CCMP',
+			'ieee80211w=2',
+			'sae_pwe=2',
+			'beacon_prot=0',
+			`wpa_passphrase=${r.key}`);
+	} else if (enc == 'psk2') {
+		push(lines,
+			'wpa=2',
+			'wpa_key_mgmt=WPA-PSK',
+			'wpa_pairwise=CCMP',
+			'rsn_pairwise=CCMP',
+			'ieee80211w=0',
+			'beacon_prot=0',
+			`wpa_passphrase=${r.key}`);
+	} else {
+		// sae-mixed (WPA2-PSK + WPA3-SAE): WCN7851 qcacld-3.0 requires beacon_prot=0 + sae_require_mfp=1 + wpa_pairwise=CCMP
+		// so Apple iPhone iOS 17/18/26 Wi-Fi 6/7 association & 4-way handshake succeed reliably!
+		push(lines,
+			'wpa=2',
+			'wpa_key_mgmt=WPA-PSK SAE',
+			'wpa_pairwise=CCMP',
+			'rsn_pairwise=CCMP',
+			'ieee80211w=1',
+			'sae_require_mfp=1',
+			'sae_pwe=2',
+			'beacon_prot=0',
+			'wps_cred_add_sae=1',
+			`wpa_passphrase=${r.key}`);
+	}
+
+	return join('\n', lines) + '\n';
+}
+
+// Compact ISO/IEC 18004 QR Version 3/4 Byte-Mode ECC-L generator in pure ucode for LCD & WebApp
+function gf_mul(x, y) {
+	let r = 0;
+	for (let i = 7; i >= 0; i--) {
+		r = ((r << 1) ^ ((r & 0x80) ? 0x11d : 0)) & 0xff;
+		if ((y >> i) & 1) r ^= x;
+	}
+	return r;
+}
+
+function rs_rem(data, deg) {
+	let gen = [1];
+	let root = 1;
+	for (let i = 0; i < deg; i++) {
+		let nxt = [];
+		for (let j = 0; j <= length(gen); j++) push(nxt, 0);
+		for (let j = 0; j < length(gen); j++) {
+			nxt[j] ^= gen[j];
+			nxt[j + 1] ^= gf_mul(gen[j], root);
+		}
+		gen = nxt;
+		root = gf_mul(root, 2);
+	}
+	let rem = [];
+	for (let i = 0; i < deg; i++) push(rem, 0);
+	for (let b in data) {
+		let factor = b ^ rem[0];
+		shift(rem);
+		push(rem, 0);
+		for (let j = 0; j < deg; j++)
+			rem[j] ^= gf_mul(gen[j + 1], factor);
+	}
+	return rem;
+}
+
+function generate_qr_matrix(text) {
+	let bytes = [];
+	for (let i = 0; i < length(text); i++) push(bytes, ord(text, i));
+	// Select smallest ECC-L version that fits byte mode (ver 3: 53B, ver 4: 78B, ver 5: 106B)
+	let ver = 3, data_cw = 55, ecc_cw = 15, align = [6, 22];
+	if (length(bytes) > 53 && length(bytes) <= 78) {
+		ver = 4; data_cw = 80; ecc_cw = 20; align = [6, 26];
+	} else if (length(bytes) > 78) {
+		ver = 5; data_cw = 108; ecc_cw = 26; align = [6, 30];
+	}
+	let sz = ver * 4 + 17;
+	let bits = [];
+	function add_bits(v, n) { for (let i = n - 1; i >= 0; i--) push(bits, (v >> i) & 1); }
+	add_bits(4, 4); // Byte mode
+	add_bits(length(bytes), 8);
+	for (let b in bytes) add_bits(b, 8);
+	let cap = data_cw * 8;
+	for (let i = 0; i < 4 && length(bits) < cap; i++) push(bits, 0);
+	while (length(bits) % 8 != 0) push(bits, 0);
+	let pad_idx = 0;
+	while (length(bits) < cap) { add_bits((pad_idx++ % 2 == 0) ? 0xEC : 0x11, 8); }
+
+	let cws = [];
+	for (let i = 0; i < length(bits); i += 8) {
+		let v = 0;
+		for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+		push(cws, v);
+	}
+	let ecc = rs_rem(cws, ecc_cw);
+	let all_cw = [...cws, ...ecc];
+
+	let mod = [], is_fn = [];
+	for (let r = 0; r < sz; r++) {
+		let mr = [], fr = [];
+		for (let c = 0; c < sz; c++) { push(mr, 0); push(fr, false); }
+		push(mod, mr); push(is_fn, fr);
+	}
+	function set_fn(x, y, dark) {
+		if (x >= 0 && x < sz && y >= 0 && y < sz) { mod[y][x] = dark ? 1 : 0; is_fn[y][x] = true; }
+	}
+	function uabs(v) { return (v < 0) ? -v : v; }
+	function finder(cx, cy) {
+		for (let dy = -4; dy <= 4; dy++)
+			for (let dx = -4; dx <= 4; dx++) {
+				let d = (uabs(dx) > uabs(dy)) ? uabs(dx) : uabs(dy);
+				set_fn(cx + dx, cy + dy, d != 2 && d != 4);
+			}
+	}
+	finder(3, 3); finder(sz - 4, 3); finder(3, sz - 4);
+	for (let i = 0; i < sz; i++) {
+		if (!is_fn[6][i]) set_fn(i, 6, i % 2 == 0);
+		if (!is_fn[i][6]) set_fn(6, i, i % 2 == 0);
+	}
+	for (let ay in align)
+		for (let ax in align) {
+			if ((ax == 6 && ay == 6) || (ax == 6 && ay == sz - 7) || (ax == sz - 7 && ay == 6)) continue;
+			for (let dy = -2; dy <= 2; dy++)
+				for (let dx = -2; dx <= 2; dx++) {
+					let d = (uabs(dx) > uabs(dy)) ? uabs(dx) : uabs(dy);
+					set_fn(ax + dx, ay + dy, d != 1);
+				}
+		}
+	// Reserve format bits
+	for (let i = 0; i <= 8; i++) {
+		if (i != 6) { set_fn(8, i, false); set_fn(i, 8, false); }
+		if (i < 8)  { set_fn(sz - 1 - i, 8, false); set_fn(8, sz - 1 - i, false); }
+	}
+	set_fn(8, sz - 8, true);
+
+	// Zigzag data placement
+	let bi = 0, total_bits = length(all_cw) * 8;
+	for (let right = sz - 1; right >= 1; right -= 2) {
+		if (right == 6) right = 5;
+		for (let vert = 0; vert < sz; vert++) {
+			for (let j = 0; j < 2; j++) {
+				let x = right - j;
+				let up = (((right + 1) & 2) == 0);
+				let y = up ? (sz - 1 - vert) : vert;
+				if (!is_fn[y][x] && bi < total_bits) {
+					mod[y][x] = (all_cw[bi >> 3] >> (7 - (bi & 7))) & 1;
+					bi++;
+				}
+			}
+		}
+	}
+	// Mask 0: (x + y) % 2 == 0; ECC-L (01) + Mask 0 (000) -> format bits 0x77c4
+	for (let y = 0; y < sz; y++)
+		for (let x = 0; x < sz; x++)
+			if (!is_fn[y][x] && ((x + y) % 2 == 0))
+				mod[y][x] ^= 1;
+
+	let fmt = 0x77c4;
+	for (let i = 0; i <= 5; i++) set_fn(8, i, (fmt >> i) & 1);
+	set_fn(8, 7, (fmt >> 6) & 1);
+	set_fn(8, 8, (fmt >> 7) & 1);
+	set_fn(7, 8, (fmt >> 8) & 1);
+	for (let i = 9; i < 15; i++) set_fn(14 - i, 8, (fmt >> i) & 1);
+	for (let i = 0; i < 8; i++) set_fn(sz - 1 - i, 8, (fmt >> i) & 1);
+	for (let i = 8; i < 15; i++) set_fn(8, sz - 15 + i, (fmt >> i) & 1);
+	set_fn(8, sz - 8, true);
+
+	return mod;
+}
+
+function write_wifi_qr(cfg) {
+	// Pick primary active radio (prefer 5G, then 6G, then 2G)
+	let r = cfg.radios['5g'].enabled ? cfg.radios['5g'] :
+	        (cfg.radios['6g'].enabled ? cfg.radios['6g'] : cfg.radios['2g']);
+	let auth = (r.encryption == 'none') ? 'nopass' : ((r.encryption == 'sae') ? 'SAE' : 'WPA');
+	let esc = (s) => replace(replace(replace(replace(s, '\\', '\\\\'), ';', '\\;'), ',', '\\,'), ':', '\\:');
+	let payload = (auth == 'nopass')
+		? `WIFI:T:nopass;S:${esc(r.ssid)};;`
+		: `WIFI:T:${auth};S:${esc(r.ssid)};P:${esc(r.key)};${r.hidden ? 'H:true;' : ''};`;
+	let mat = generate_qr_matrix(payload);
+	let lines = [];
+	for (let row in mat)
+		push(lines, join('', map(row, v => v ? '1' : '0')));
+	fs.writefile(QR_TXT + '.tmp', join('\n', lines) + '\n');
+	fs.rename(QR_TXT + '.tmp', QR_TXT);
+	return { ssid: r.ssid, encryption: r.encryption, payload, size: length(mat), rows: lines };
+}
+
+function build_wpa_conf(rep, country) {
+	let lines = [
+		'ctrl_interface=/var/run/wpa_supplicant',
+		'update_config=0',
+		`country=${country || 'US'}`,
+		'pmf=1',
+		'',
+		'network={',
+		`\tssid=${hex_encode_str(rep.ssid)}`,
+		'\tscan_ssid=1'
+	];
+	if (rep.bssid && match(rep.bssid, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
+		push(lines, `\tbssid=${lc(rep.bssid)}`);
+	}
+	let enc = rep.encryption || 'sae-mixed';
+	if (enc == 'none' || !rep.key) {
+		push(lines, '\tkey_mgmt=NONE');
+	} else if (enc == 'sae') {
+		let qkey = replace(replace(rep.key, '\\', '\\\\'), '"', '\\"');
+		push(lines, '\tkey_mgmt=SAE', '\tieee80211w=2', `\tsae_password="${qkey}"`);
+	} else if (enc == 'psk2') {
+		let qkey = replace(replace(rep.key, '\\', '\\\\'), '"', '\\"');
+		push(lines, '\tkey_mgmt=WPA-PSK', '\tieee80211w=0', `\tpsk="${qkey}"`);
+	} else {
+		// Auto WPA2-PSK / WPA3-SAE mixed client compatibility
+		let qkey = replace(replace(rep.key, '\\', '\\\\'), '"', '\\"');
+		push(lines, '\tkey_mgmt=WPA-PSK SAE', '\tieee80211w=1', `\tpsk="${qkey}"`, `\tsae_password="${qkey}"`);
+	}
+	push(lines, '}');
+	return join('\n', lines) + '\n';
+}
+
+function sync_wan_firewall(repeater_on) {
+	let ctx = uci.cursor();
+	ctx.load('firewall');
+	let changed = false;
+	ctx.foreach('firewall', 'zone', function(s) {
+		if (s.name == 'wan') {
+			let devs = (type(s.device) == 'array') ? s.device : (s.device ? [s.device] : ['rmnet_data0']);
+			let has_w0 = (index(devs, 'wlan0') >= 0);
+			if (repeater_on && !has_w0) {
+				ctx.set('firewall', s['.name'], 'device', ['rmnet_data0', 'wlan0']);
+				changed = true;
+			} else if (!repeater_on && has_w0) {
+				ctx.set('firewall', s['.name'], 'device', ['rmnet_data0']);
+				changed = true;
+			}
+		}
+	});
+	if (changed) {
+		ctx.commit('firewall');
+		sh_rc('/etc/init.d/firewall reload');
+	}
+}
+
+function freq_to_chan(freq) {
+	if (freq == 2484) return 14;
+	if (freq >= 2412 && freq <= 2472) return (freq - 2407) / 5;
+	if (freq >= 5180 && freq <= 5885) return (freq - 5000) / 5;
+	if (freq >= 5955 && freq <= 7115) return (freq - 5950) / 5;
+	return 0;
+}
+
+function scan_wifi_networks() {
+	let phy = get_phy();
+	let scan_out = '';
+	// Try non-disruptive ap-force scan on active interfaces first
+	for (let ifn in ['wlan0', 'wlan2']) {
+		if (!fs.access(`/sys/class/net/${ifn}`)) continue;
+		scan_out = sh(`iw dev ${ifn} scan ap-force`);
+		if (length(scan_out) > 40) break;
+		sh_rc(`ip link set dev ${ifn} up`);
+		scan_out = sh(`iw dev ${ifn} scan`);
+		if (length(scan_out) > 40) break;
+	}
+
+	let saved = load_saved_nets();
+	let saved_map = {};
+	for (let sv in saved) if (sv && sv.ssid) saved_map[sv.ssid] = sv;
+
+	let by_key = {};
+	let cur = null;
+
+	let flush_cur = function() {
+		if (!cur || !cur.ssid) return;
+		let band = (cur.freq_mhz >= 5925) ? '6G' : ((cur.freq_mhz >= 5000) ? '5G' : '2.4G');
+		cur.band = band;
+		cur.channel = freq_to_chan(cur.freq_mhz);
+		let q = (cur.signal_dbm + 100) * 2;
+		if (q < 5) q = 5;
+		if (q > 100) q = 100;
+		cur.quality = q;
+		if (cur.has_sae && cur.has_psk) cur.encryption = 'sae-mixed';
+		else if (cur.has_sae) cur.encryption = 'sae';
+		else if (cur.has_rsn || cur.has_wpa) cur.encryption = 'psk2';
+		else if (cur.privacy) cur.encryption = 'psk2';
+		else cur.encryption = 'none';
+		cur.saved = (saved_map[cur.ssid] != null);
+
+		let k = `${cur.ssid}|${band}`;
+		if (!by_key[k] || cur.signal_dbm > by_key[k].signal_dbm) {
+			by_key[k] = {
+				ssid: cur.ssid,
+				bssid: cur.bssid,
+				freq_mhz: cur.freq_mhz,
+				channel: cur.channel,
+				band: cur.band,
+				signal_dbm: cur.signal_dbm,
+				quality: cur.quality,
+				encryption: cur.encryption,
+				saved: cur.saved
+			};
+		}
+	};
+
+	for (let line in split(scan_out, '\n')) {
+		let m;
+		if ((m = match(line, /^BSS\s+([0-9a-fA-F:]{17})/))) {
+			flush_cur();
+			cur = { bssid: lc(m[1]), ssid: '', freq_mhz: 2412, signal_dbm: -90, privacy: false, has_rsn: false, has_wpa: false, has_sae: false, has_psk: false };
+		} else if (cur) {
+			if ((m = match(line, /^\s*freq:\s+(\d+)/))) cur.freq_mhz = int(m[1]);
+			else if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur.signal_dbm = int(m[1]);
+			else if ((m = match(line, /^\s*capability:.*Privacy/))) cur.privacy = true;
+			else if ((m = match(line, /^\s*SSID:\s*(.*)$/))) {
+				let s = decode_iw_ssid(m[1]);
+				if (length(s) > 0 && index(s, '\x00') < 0) cur.ssid = s;
+			} else if (match(line, /^\s*RSN:/)) cur.has_rsn = true;
+			else if (match(line, /^\s*WPA:/)) cur.has_wpa = true;
+			else if (match(line, /Authentication suites:.*SAE/)) cur.has_sae = true;
+			else if (match(line, /Authentication suites:.*PSK/)) cur.has_psk = true;
+		}
+	}
+	flush_cur();
+
+	let list = [];
+	for (let k in keys(by_key)) push(list, by_key[k]);
+	sort(list, (a, b) => b.signal_dbm - a.signal_dbm);
+	return { ok: true, phy, count: length(list), networks: list, saved };
+}
+
+function get_repeater_live(cfg) {
+	let rep = cfg.repeater;
+	let st_json = json(fs.readfile(REP_STATE) || '{}') || {};
+	let wpa_state = 'DISABLED';
+	let connected = false;
+	let bssid = '', ssid = rep.ssid || '', freq = 0, sig = -100, rx_mbps = 0, tx_mbps = 0;
+
+	if (rep.enabled && fs.access('/sys/class/net/wlan0')) {
+		const WPA_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/wpa_cli';
+		let ws = sh(`${WPA_CLI} -i wlan0 -p /var/run/wpa_supplicant status`);
+		for (let l in split(ws, '\n')) {
+			let m;
+			if ((m = match(l, /^wpa_state=(.+)$/))) wpa_state = m[1];
+			else if ((m = match(l, /^bssid=(.+)$/))) bssid = lc(m[1]);
+			else if ((m = match(l, /^freq=(\d+)$/))) freq = int(m[1]);
+		}
+		let lnk = sh('iw dev wlan0 link');
+		if (index(lnk, 'Connected to ') >= 0) {
+			connected = true;
+			wpa_state = 'COMPLETED';
+			for (let l in split(lnk, '\n')) {
+				let m;
+				if ((m = match(l, /Connected to ([0-9a-fA-F:]{17})/))) bssid = lc(m[1]);
+				else if ((m = match(l, /^\s*SSID:\s*(.+)$/))) ssid = decode_iw_ssid(m[1]);
+				else if ((m = match(l, /^\s*freq:\s*(\d+)/))) freq = int(m[1]);
+				else if ((m = match(l, /^\s*signal:\s*(-?\d+)/))) sig = int(m[1]);
+				else if ((m = match(l, /^\s*rx bitrate:\s*([0-9.]+)/))) rx_mbps = +m[1];
+				else if ((m = match(l, /^\s*tx bitrate:\s*([0-9.]+)/))) tx_mbps = +m[1];
+			}
+		}
+	}
+
+	let rx_b = int(trim(fs.readfile('/sys/class/net/wlan0/statistics/rx_bytes') || '0'));
+	let tx_b = int(trim(fs.readfile('/sys/class/net/wlan0/statistics/tx_bytes') || '0'));
+	let band = (freq >= 5925) ? '6G' : ((freq >= 5000) ? '5G' : (freq > 0 ? '2.4G' : ''));
+
+	return {
+		enabled: rep.enabled,
+		ssid: ssid || rep.ssid,
+		cfg_ssid: rep.ssid,
+		cfg_bssid: rep.bssid,
+		encryption: rep.encryption,
+		key: rep.key,
+		ap_band: rep.ap_band,
+		metric: rep.metric,
+		custom_dns: rep.custom_dns,
+		wpa_state,
+		connected,
+		internet_ready: !!(connected && st_json.active && st_json.ip),
+		bssid,
+		freq_mhz: freq,
+		channel: freq > 0 ? freq_to_chan(freq) : 0,
+		band,
+		signal_dbm: connected ? sig : null,
+		rx_mbps,
+		tx_mbps,
+		ipv4: connected ? (st_json.ip || '') : '',
+		mask: connected ? (st_json.mask || '') : '',
+		gw: connected ? (st_json.gw || '') : '',
+		dns: connected ? (st_json.dns || '') : '',
+		subnet_conflict: !!st_json.subnet_conflict,
+		rx_bytes: rep.enabled ? rx_b : 0,
+		tx_bytes: rep.enabled ? tx_b : 0,
+		saved: load_saved_nets()
+	};
+}
+
+function generate_runtime_configs() {
+	let cfg = load_cfg();
+	fs.mkdir(HAPD_DIR);
+	sh_rc(`rm -f ${HAPD_DIR}/*.conf ${HAPD_DIR}/*.meta`);
+
+	let rep_on = (cfg.repeater.enabled && length(cfg.repeater.ssid) > 0);
+	let active_bands = [];
+	let slot0 = null, slot2 = null;
+
+	if (cfg.idle_sleeping) {
+		// Hotspot AP is temporarily paused due to idle timeout; keep WISP STA if active
+		if (rep_on) {
+			fs.writefile(`${HAPD_DIR}/wpa_supplicant-wlan0.conf`, build_wpa_conf(cfg.repeater, cfg.country_code));
+		}
+		write_wifi_qr(cfg);
+		return { cfg, active_bands, slot0, slot2, repeater_active: rep_on };
+	}
+
+	if (rep_on) {
+		// WCN7851 STA+AP Dual-MAC mode: wlan0 = managed STA (2.4G/5G/6G), wlan2 = local AP
+		fs.writefile(`${HAPD_DIR}/wpa_supplicant-wlan0.conf`, build_wpa_conf(cfg.repeater, cfg.country_code));
+		let apb = cfg.repeater.ap_band || '5g';
+		if (apb != '2g' && apb != '5g' && apb != '6g') apb = '5g';
+		if (cfg.radios[apb].enabled) {
+			slot2 = apb;
+		} else if (cfg.radios['5g'].enabled || cfg.radios['2g'].enabled || cfg.radios['6g'].enabled) {
+			slot2 = apb;
+		}
+		if (slot2) push(active_bands, slot2);
+	} else {
+		// Standard Dual-AP mode (#channels <= 2)
+		if (cfg.radios['2g'].enabled) push(active_bands, '2g');
+		if (cfg.radios['5g'].enabled) push(active_bands, '5g');
+		if (cfg.radios['6g'].enabled) push(active_bands, '6g');
+
+		if (length(active_bands) > 2) {
+			if (cfg.prefer_pair == '5g_6g') active_bands = ['5g', '6g'];
+			else if (cfg.prefer_pair == '2g_6g') active_bands = ['2g', '6g'];
+			else active_bands = ['2g', '5g'];
+		}
+
+		if (index(active_bands, '2g') >= 0) {
+			slot0 = '2g';
+			if (index(active_bands, '6g') >= 0) slot2 = '6g';
+			else if (index(active_bands, '5g') >= 0) slot2 = '5g';
+		} else if (length(active_bands) == 2) {
+			slot0 = active_bands[0];
+			slot2 = active_bands[1];
+		} else if (length(active_bands) == 1) {
+			if (active_bands[0] == '2g') slot0 = '2g';
+			else slot2 = active_bands[0];
+		}
+	}
+
+	let dual_radio = !!((slot0 && slot2) || (rep_on && slot2));
+	let hbs_5g_6g  = !!((slot0 == '5g' && slot2 == '6g') || (slot0 == '6g' && slot2 == '5g'));
+
+	if (slot0) {
+		fs.writefile(`${HAPD_DIR}/wlan0.conf`, build_hapd_conf('wlan0', slot0, cfg.radios[slot0], cfg.country_code, dual_radio, hbs_5g_6g, rep_on));
+		fs.writefile(`${HAPD_DIR}/wlan0.meta`, sprintf('%J\n', { band: slot0, txpower: cfg.radios[slot0].txpower, country: cfg.country_code }));
+	}
+	if (slot2) {
+		fs.writefile(`${HAPD_DIR}/wlan2.conf`, build_hapd_conf('wlan2', slot2, cfg.radios[slot2], cfg.country_code, dual_radio, hbs_5g_6g, rep_on));
+		fs.writefile(`${HAPD_DIR}/wlan2.meta`, sprintf('%J\n', { band: slot2, txpower: cfg.radios[slot2].txpower, country: cfg.country_code }));
+	}
+
+	write_wifi_qr(cfg);
+	return { cfg, active_bands, slot0, slot2, repeater_active: rep_on };
+}
+
+function get_live_status() {
+	let cfg = load_cfg();
+	let iw_dev = sh('iw dev');
+	let reg_out = sh('iw reg get');
+	let live_ifaces = {};
+	let cur_if = null;
+	for (let line in split(iw_dev, '\n')) {
+		let m;
+		if ((m = match(line, /^\s*Interface\s+(\S+)/))) {
+			cur_if = m[1];
+			live_ifaces[cur_if] = { iface: cur_if, up: false };
+		} else if (cur_if) {
+			if ((m = match(line, /^\s*ssid\s+(.+)$/))) live_ifaces[cur_if].ssid = m[1];
+			else if ((m = match(line, /^\s*type\s+(\S+)/))) live_ifaces[cur_if].type = m[1];
+			else if ((m = match(line, /^\s*channel\s+(\d+)\s+\((\d+)\s+MHz\),\s+width:\s+(\d+)\s+MHz/))) {
+				live_ifaces[cur_if].channel = int(m[1]);
+				live_ifaces[cur_if].freq_mhz = int(m[2]);
+				live_ifaces[cur_if].width_mhz = int(m[3]);
+				live_ifaces[cur_if].up = true;
+			} else if ((m = match(line, /^\s*txpower\s+([0-9.]+)/))) {
+				live_ifaces[cur_if].txpower_dbm = +m[1];
+			}
+		}
+	}
+
+	// Parse DHCP leases for IP & hostname lookup
+	let leases = {};
+	let ltxt = fs.readfile('/tmp/dhcp.leases') || '';
+	for (let l in split(ltxt, '\n')) {
+		let p = split(trim(l), /\s+/);
+		if (length(p) >= 4) {
+			leases[lc(p[1])] = { ip: p[2], hostname: (p[3] != '*') ? p[3] : '' };
+		}
+	}
+
+	let clients = [];
+	let wifi_macs = {};
+	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	for (let ifn in ['wlan0', 'wlan2']) {
+		let li = live_ifaces[ifn];
+		if (!li || li.type != 'AP') continue;
+		let hst = fs.access(`/var/run/hostapd/${ifn}`) ? sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} status`) : '';
+		let sm = match(hst, /state=(\S+)/);
+		if (sm) li.hapd_state = sm[1];
+		let cm = match(hst, /cac_time_left_seconds=(\d+)/);
+		if (cm) li.dfs_cac_left_sec = int(cm[1]);
+		if (!li.up && (li.hapd_state == 'DFS' || li.hapd_state == 'ENABLED' || li.hapd_state == 'HT_SCAN')) {
+			let fm = match(hst, /\nfreq=(\d+)/);
+			let chm = match(hst, /\nchannel=(\d+)/);
+			let ssm = match(hst, /\nssid\[0\]=(.+)/);
+			let cwm = match(hst, /\neht_oper_chwidth=(\d+)/) || match(hst, /\nvht_oper_chwidth=(\d+)/);
+			if (fm) li.freq_mhz = int(fm[1]);
+			if (chm) li.channel = int(chm[1]);
+			if (ssm) li.ssid = trim(ssm[1]);
+			if (cwm) {
+				let cwv = int(cwm[1]);
+				li.width_mhz = (cwv == 4) ? 320 : ((cwv == 2) ? 160 : ((cwv == 1) ? 80 : 40));
+			}
+			if (li.freq_mhz > 0) li.up = true;
+		}
+		if (!li.up) continue;
+		let band = (li.freq_mhz >= 5925) ? '6G' : ((li.freq_mhz >= 5000) ? '5G' : '2.4G');
+		let nm = match(hst, /num_sta\[0\]=(\d+)/);
+		if (li.hapd_state == 'DFS' || (nm && int(nm[1]) == 0)) continue;
+		// Query exact connected station MACs via `station get <mac>` instead of `station dump`
+		// so qcacld-3.0 never emits `__wlan_hdd_cfg80211_dump_station: peer idx N NOT FOUND` kernel errors.
+		let sta_list = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} list_sta`);
+		let dump_parts = [];
+		for (let smac in split(sta_list, /\s+/)) {
+			smac = trim(smac);
+			if (match(smac, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
+				let sinfo = sh(`iw dev ${ifn} station get ${smac}`);
+				if (sinfo) push(dump_parts, sinfo);
+			}
+		}
+		let dump = join('\n', dump_parts);
+		let cur_c = null;
+		let flush_sta = function() {
+			if (!cur_c) return;
+			cur_c.rate_mbps = int(((cur_c.tx_mbps > cur_c.rx_mbps) ? cur_c.tx_mbps : cur_c.rx_mbps) + 0.5);
+			wifi_macs[cur_c.mac] = true;
+			push(clients, cur_c);
+			cur_c = null;
+		};
+		for (let line in split(dump, '\n')) {
+			let m;
+			if ((m = match(line, /^Station\s+([0-9a-fA-F:]+)/))) {
+				flush_sta();
+				let mac = lc(m[1]);
+				let ls = leases[mac] || {};
+				cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
+			} else if (cur_c) {
+				if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur_c.signal_dbm = int(m[1]);
+				else if ((m = match(line, /^\s*tx bitrate:\s+([0-9.]+)/))) cur_c.tx_mbps = +m[1];
+				else if ((m = match(line, /^\s*rx bitrate:\s+([0-9.]+)/))) cur_c.rx_mbps = +m[1];
+			}
+		}
+		flush_sta();
+	}
+
+	// Detect active Wired USB/LAN clients (Mac / Windows / iPhone / Android on ecm0, rndis0, usb0, ncm0)
+	let udc_spd = trim(fs.readfile('/sys/class/udc/a600000.dwc3/current_speed') || '');
+	let usb_mbps = 480;
+	if (index(udc_spd, 'super-speed-plus') >= 0) usb_mbps = 10000;
+	else if (index(udc_spd, 'super-speed') >= 0) usb_mbps = 5000;
+	else if (index(udc_spd, 'high-speed') >= 0)  usb_mbps = 480;
+	else if (index(udc_spd, 'full-speed') >= 0)  usb_mbps = 12;
+
+	let usb_ports = {};
+	let any_usb_carrier = false;
+	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'ncm0']) {
+		if (trim(fs.readfile(`/sys/class/net/${uif}/carrier`) || '0') == '1') {
+			any_usb_carrier = true;
+			let pstr = trim(fs.readfile(`/sys/class/net/${uif}/brport/port_no`) || '');
+			let pno = (substr(pstr, 0, 2) == '0x') ? hex(substr(pstr, 2)) : int(pstr);
+			if (pno > 0) usb_ports['' + pno] = uif;
+		}
+	}
+
+	if (any_usb_carrier) {
+		let usb_fdb = {};
+		let fdb_raw = fs.readfile('/sys/class/net/br-lan/brforward');
+		if (fdb_raw && length(fdb_raw) >= 16) {
+			for (let off = 0; off + 16 <= length(fdb_raw); off += 16) {
+				let is_local = ord(fdb_raw, off + 7);
+				if (is_local != 0) continue;
+				let pno = ord(fdb_raw, off + 6) | (ord(fdb_raw, off + 12) << 8);
+				let uif = usb_ports['' + pno];
+				if (!uif) continue;
+				let age_cs = ord(fdb_raw, off + 8) | (ord(fdb_raw, off + 9) << 8) |
+				             (ord(fdb_raw, off + 10) << 16) | (ord(fdb_raw, off + 11) << 24);
+				let mac = sprintf('%02x:%02x:%02x:%02x:%02x:%02x',
+					ord(fdb_raw, off), ord(fdb_raw, off + 1), ord(fdb_raw, off + 2),
+					ord(fdb_raw, off + 3), ord(fdb_raw, off + 4), ord(fdb_raw, off + 5));
+				usb_fdb[mac] = { iface: uif, age_cs };
+			}
+		}
+
+		let seen_wired = {};
+		let neigh = sh('ip -4 neigh show dev br-lan');
+		for (let nl in split(neigh, '\n')) {
+			let nm = match(nl, /^([0-9.]+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)/);
+			if (!nm) continue;
+			let ip = nm[1], mac = lc(nm[2]), nst = nm[3];
+			if (nst == 'FAILED' || wifi_macs[mac] || seen_wired[mac]) continue;
+			let fdb = usb_fdb[mac];
+			if (!fdb) continue;
+			if (nst == 'STALE' && fdb.age_cs > 18000 && !leases[mac]) continue;
+			seen_wired[mac] = true;
+			let ls = leases[mac] || {};
+			push(clients, {
+				mac,
+				iface: fdb.iface,
+				band: '有线',
+				wired: true,
+				ip: ip || ls.ip || '',
+				hostname: ls.hostname || 'USB 有线设备',
+				signal_dbm: 0,
+				tx_mbps: usb_mbps,
+				rx_mbps: usb_mbps,
+				rate_mbps: usb_mbps
+			});
+		}
+		for (let mac in keys(usb_fdb)) {
+			if (seen_wired[mac] || wifi_macs[mac]) continue;
+			let fdb = usb_fdb[mac];
+			let ls = leases[mac];
+			if (ls && fdb.age_cs <= 12000) {
+				seen_wired[mac] = true;
+				push(clients, {
+					mac,
+					iface: fdb.iface,
+					band: '有线',
+					wired: true,
+					ip: ls.ip || '',
+					hostname: ls.hostname || 'USB 有线设备',
+					signal_dbm: 0,
+					tx_mbps: usb_mbps,
+					rx_mbps: usb_mbps,
+					rate_mbps: usb_mbps
+				});
+			}
+		}
+	}
+
+	let phy = get_phy();
+	let phy_info = sh(`iw phy ${phy} info | grep -E "Band 4:|320MHz"`);
+	let hw_6g_unlocked = (index(phy_info, 'Band 4:') >= 0);
+
+	// Annotate radios with live interface info
+	for (let b in ['2g', '5g', '6g']) {
+		cfg.radios[b].active = false;
+		cfg.radios[b].live = null;
+	}
+	for (let ifn in keys(live_ifaces)) {
+		let li = live_ifaces[ifn];
+		if (!li.up || li.type != 'AP') continue;
+		let b = (li.freq_mhz >= 5925) ? '6g' : ((li.freq_mhz >= 5000) ? '5g' : '2g');
+		cfg.radios[b].active = true;
+		cfg.radios[b].live = li;
+	}
+
+	let reg_cc = cfg.country_code;
+	let rm = match(reg_out, /phy#\d+.*\ncountry\s+([A-Z0-9]{2}):/);
+	if (rm) reg_cc = rm[1];
+	let nfc_cfg = load_nfc_cfg();
+
+	return {
+		ok: true,
+		phy,
+		hw_6g_320mhz_supported: hw_6g_unlocked,
+		nfc_enabled: nfc_cfg.enabled,
+		concurrency_limit: 2,
+		country_code: cfg.country_code,
+		live_reg_country: reg_cc,
+		prefer_pair: cfg.prefer_pair,
+		idle_off_min: cfg.idle_off_min,
+		idle_sleeping: cfg.idle_sleeping,
+		repeater: get_repeater_live(cfg),
+		radios: cfg.radios,
+		clients
+	};
+}
+
+const APPLYING_FILE = '/tmp/u60-wifi-applying';
+const OC_SLEEP_FILE = '/tmp/u60-oc-paused-sleep';
+
+function resume_openclash_if_paused() {
+	if (!fs.access(OC_SLEEP_FILE) && trim(fs.readfile('/tmp/u60-oc-power.want') || '') != 'pause') return;
+	system('/usr/libexec/u60-oc-power.sh resume </dev/null >/dev/null 2>&1 &');
+}
+
+function pause_openclash_if_idle() {
+	if (int(trim(fs.readfile('/sys/class/power_supply/usb/online') || '0')) > 0) return;
+	if (fs.access('/sys/class/typec/port0/port0-partner')) return;
+	if (sh('uci -q get openclash.config.enable') != '1') return;
+	if (length(sh('pidof clash clash_meta mihomo')) == 0) return;
+	system('/usr/libexec/u60-oc-power.sh pause </dev/null >/dev/null 2>&1 &');
+}
+
+function is_wifi_applying() {
+	if (!fs.access(APPLYING_FILE)) return false;
+	let ts = int(trim(fs.readfile(APPLYING_FILE) || '0'));
+	if (ts > 0 && (time() - ts) > 35) {
+		fs.unlink(APPLYING_FILE);
+		return false;
+	}
+	return true;
+}
+
+function apply_wifi() {
+	fs.writefile(APPLYING_FILE, '' + time());
+	fs.unlink(IDLE_SLEEP_FILE);
+	fs.writefile(IDLE_SINCE_FILE, '' + time());
+	let phy = get_phy();
+	if (fs.access('/sys/class/net/wlan0') && !fs.access('/sys/class/net/wlan2')) {
+		sh_rc(`iw phy ${phy} interface add wlan2 type __ap`);
+	}
+	let res = generate_runtime_configs();
+	sync_wan_firewall(res.repeater_active);
+	sh_rc(`iw reg set ${res.cfg.country_code}`);
+	sh_rc('/etc/init.d/u60-wifi stop');
+	sleep(3000); // Wait for cnss PCIe RC0 power-down (~2.4s) before re-opening vdevs
+	sh_rc('/etc/init.d/u60-wifi start');
+
+	// Wait up to 9s for expected interfaces to reach AP / STA mode
+	let expected = (res.slot0 ? 1 : 0) + (res.slot2 ? 1 : 0);
+	if (expected > 0 || res.repeater_active) {
+		resume_openclash_if_paused();
+	}
+	let ok = (expected == 0 && !res.repeater_active);
+	for (let i = 0; i < 9 && !ok; i++) {
+		sleep(1000);
+		let st = get_live_status();
+		let up_cnt = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
+		let rep_ok = (!res.repeater_active) || st.repeater.connected || i >= 6;
+		if (up_cnt >= expected && rep_ok) ok = true;
+	}
+	if (expected > 0) sleep(800); // Let hostapd AP-CSA-FINISHED complete before applying txpower limit
+
+	// Apply explicit TX power limits and bridge enslavement for USB multi-OS + AP interfaces
+	for (let uif in ['ecm0', 'rndis0', 'usb0', 'usb1', 'ncm0']) {
+		if (fs.access(`/sys/class/net/${uif}`)) {
+			if ((uif == 'usb0' || uif == 'usb1') && index(sh(`readlink /sys/class/net/${uif}`), 'xhci') >= 0)
+				continue;
+			sh_rc(`ip link set dev ${uif} master br-lan; ip link set dev ${uif} up`);
+		}
+	}
+	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	for (let ifn in ['wlan0', 'wlan2']) {
+		let mtxt = fs.readfile(`${HAPD_DIR}/${ifn}.meta`);
+		if (mtxt) {
+			let meta = json(mtxt);
+			if (fs.access(`/sys/class/net/${ifn}`)) {
+				sh_rc(`ip link set dev ${ifn} master br-lan`);
+			}
+			if (meta && meta.txpower > 0) {
+				let hst = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ifn} status`);
+				if (index(hst, 'state=DFS') >= 0) {
+					// Defer txpower limit until 60s DFS CAC completes; close all FDs on outer subshell so RPC never hangs!
+					system(`(sleep 62; iw dev ${ifn} set txpower limit ${int(meta.txpower) * 100}) </dev/null >/dev/null 2>&1 &`);
+				} else {
+					sh_rc(`iw dev ${ifn} set txpower limit ${int(meta.txpower) * 100}`);
+				}
+			}
+		} else if (ifn == 'wlan0' && res.repeater_active) {
+			sh_rc('ip link set dev wlan0 nomaster');
+		}
+	}
+
+	// Auto-sync onboard NFC tap-to-connect tag if NFC is enabled
+	sync_nfc_tag(res.cfg);
+	sh_rc('[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime');
+	sh_rc('[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh');
+
+	fs.unlink(APPLYING_FILE);
+	fs.writefile('/tmp/.u60-force-slow', '1');
+	return get_live_status();
+}
+
+function apply_wifi_checked() {
+	let st = apply_wifi();
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	let want_cnt = ((ctx.get('u60_wifi', 'radio_2g', 'enabled') == '1') ? 1 : 0) +
+	               ((ctx.get('u60_wifi', 'radio_5g', 'enabled') == '1') ? 1 : 0) +
+	               ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1') ? 1 : 0);
+	let got_cnt  = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
+	if (want_cnt > 0 && got_cnt == 0 && fs.access('/tmp/u60_wifi.bak')) {
+		sh_rc('cp -f /tmp/u60_wifi.bak /etc/config/u60_wifi');
+		st = apply_wifi();
+		st.rolled_back = true;
+		st.warning = '新无线参数未能启动 AP，已自动回退到上一份可用配置';
+	}
+	fs.writefile('/tmp/.u60-force-slow', '1');
+	return st;
+}
+
+function schedule_apply_bg(check_rollback) {
+	fs.unlink(IDLE_SLEEP_FILE);
+	fs.writefile(IDLE_SINCE_FILE, '' + time());
+	fs.writefile(APPLYING_FILE, '' + time());
+	fs.writefile('/tmp/.u60-force-slow', '1');
+	let sub = check_rollback ? 'apply-checked' : 'apply';
+	system(`(exec 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) </dev/null >/dev/null 2>&1 &`);
+	let st = get_live_status();
+	st.applying = true;
+	return st;
+}
+
+let is_bg = false;
+let has_lock = false;
+let args = [];
+for (let a in ARGV) {
+	if (a == '--bg') is_bg = true;
+	else if (a == '--locked') has_lock = true;
+	else push(args, a);
+}
+let cmd = args[0] || 'status';
+
+function run_locked_self(subcmd) {
+	if (has_lock) return null;
+	let out = sh(`flock -w 45 /tmp/u60-wifi-apply.lock /usr/sbin/u60-wifi-mgr ${subcmd} --locked`);
+	return json(out || '{}') || { ok: false, raw: out };
+}
+
+if (cmd == 'status') {
+	let st = get_live_status();
+	st.applying = is_wifi_applying();
+	print(sprintf('%J\n', st));
+} else if (cmd == 'scan') {
+	print(sprintf('%J\n', scan_wifi_networks()));
+} else if (cmd == 'repeater-toggle') {
+	let en = (args[1] == '1' || args[1] == 'true');
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	if (!ctx.get('u60_wifi', 'repeater')) ctx.set('u60_wifi', 'repeater', 'repeater');
+	let was_en = (ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1';
+	ctx.set('u60_wifi', 'repeater', 'enabled', en ? '1' : '0');
+	if (en) {
+		if (!was_en) {
+			let cur_mask = sprintf('%s,%s,%s',
+				(ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1' ? '1' : '0',
+				(ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1' ? '1' : '0',
+				(ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1' ? '1' : '0');
+			ctx.set('u60_wifi', 'repeater', 'saved_radios', cur_mask);
+		}
+		let apb = ctx.get('u60_wifi', 'repeater', 'ap_band') || '5g';
+		if (apb != '2g' && apb != '5g' && apb != '6g') apb = '5g';
+		for (let ob in ['2g', '5g', '6g'])
+			ctx.set('u60_wifi', `radio_${ob}`, 'enabled', (ob == apb) ? '1' : '0');
+	} else {
+		let sr = split(ctx.get('u60_wifi', 'repeater', 'saved_radios') || '', ',');
+		if (length(sr) == 3 && (sr[0] == '1' || sr[1] == '1' || sr[2] == '1')) {
+			ctx.set('u60_wifi', 'radio_2g', 'enabled', sr[0] == '1' ? '1' : '0');
+			ctx.set('u60_wifi', 'radio_5g', 'enabled', sr[1] == '1' ? '1' : '0');
+			ctx.set('u60_wifi', 'radio_6g', 'enabled', sr[2] == '1' ? '1' : '0');
+		} else {
+			let pp = ctx.get('u60_wifi', 'global', 'prefer_pair') || '2g_5g';
+			if (pp == '5g_6g') {
+				ctx.set('u60_wifi', 'radio_2g', 'enabled', '0');
+				ctx.set('u60_wifi', 'radio_5g', 'enabled', '1');
+				ctx.set('u60_wifi', 'radio_6g', 'enabled', '1');
+			} else if (pp == '2g_6g') {
+				ctx.set('u60_wifi', 'radio_2g', 'enabled', '1');
+				ctx.set('u60_wifi', 'radio_5g', 'enabled', '0');
+				ctx.set('u60_wifi', 'radio_6g', 'enabled', '1');
+			} else {
+				ctx.set('u60_wifi', 'radio_2g', 'enabled', '0');
+				ctx.set('u60_wifi', 'radio_5g', 'enabled', '1');
+				ctx.set('u60_wifi', 'radio_6g', 'enabled', '0');
+			}
+		}
+	}
+	ctx.commit('u60_wifi');
+	sh_rc('sync');
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : apply_wifi()));
+} else if (cmd == 'repeater-forget') {
+	let ssid = args[1] || '';
+	let saved = forget_net_profile(ssid);
+	print(sprintf('%J\n', { ok: true, saved }));
+} else if (cmd == 'repeater-set') {
+	let raw = args[1] || fs.stdin.read('all');
+	let p = json(raw || '{}');
+	if (!p) {
+		print('{"ok":false,"error":"invalid JSON"}\n');
+		exit(1);
+	}
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	if (!ctx.get('u60_wifi', 'repeater')) ctx.set('u60_wifi', 'repeater', 'repeater');
+	let was_en = (ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1';
+	if (p.enabled != null && p.enabled && !was_en) {
+		let cur_mask = sprintf('%s,%s,%s',
+			(ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1' ? '1' : '0',
+			(ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1' ? '1' : '0',
+			(ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1' ? '1' : '0');
+		ctx.set('u60_wifi', 'repeater', 'saved_radios', cur_mask);
+	}
+
+	if (p.enabled != null) ctx.set('u60_wifi', 'repeater', 'enabled', p.enabled ? '1' : '0');
+	if (p.ssid != null)    ctx.set('u60_wifi', 'repeater', 'ssid', '' + p.ssid);
+	if (p.bssid != null)   ctx.set('u60_wifi', 'repeater', 'bssid', '' + p.bssid);
+	if (p.encryption)      ctx.set('u60_wifi', 'repeater', 'encryption', '' + p.encryption);
+	if (p.ap_band)         ctx.set('u60_wifi', 'repeater', 'ap_band', '' + p.ap_band);
+	if (p.metric != null)  ctx.set('u60_wifi', 'repeater', 'metric', '' + int(p.metric || 5));
+	if (p.custom_dns != null) ctx.set('u60_wifi', 'repeater', 'custom_dns', '' + p.custom_dns);
+
+	let rep_en = (ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1';
+	let apb = ctx.get('u60_wifi', 'repeater', 'ap_band') || '5g';
+	if (apb != '2g' && apb != '5g' && apb != '6g') apb = '5g';
+	if (rep_en) {
+		for (let ob in ['2g', '5g', '6g'])
+			ctx.set('u60_wifi', `radio_${ob}`, 'enabled', (ob == apb) ? '1' : '0');
+		if (apb == '6g') {
+			let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
+			if (cc == 'CN' || cc == '00') ctx.set('u60_wifi', 'global', 'country_code', 'US');
+		}
+	} else if (was_en) {
+		let sr = split(ctx.get('u60_wifi', 'repeater', 'saved_radios') || '', ',');
+		if (length(sr) == 3 && (sr[0] == '1' || sr[1] == '1' || sr[2] == '1')) {
+			ctx.set('u60_wifi', 'radio_2g', 'enabled', sr[0] == '1' ? '1' : '0');
+			ctx.set('u60_wifi', 'radio_5g', 'enabled', sr[1] == '1' ? '1' : '0');
+			ctx.set('u60_wifi', 'radio_6g', 'enabled', sr[2] == '1' ? '1' : '0');
+		}
+	}
+
+	// If key is omitted when switching to a saved profile, look up saved key
+	let final_key = p.key;
+	if ((final_key == null || final_key == '') && p.use_saved && p.ssid) {
+		for (let sv in load_saved_nets()) {
+			if (sv && sv.ssid == p.ssid) {
+				final_key = sv.key || '';
+				if (!p.encryption && sv.encryption) ctx.set('u60_wifi', 'repeater', 'encryption', sv.encryption);
+				break;
+			}
+		}
+	}
+	if (final_key != null) ctx.set('u60_wifi', 'repeater', 'key', '' + final_key);
+	ctx.commit('u60_wifi');
+	sh_rc('sync');
+
+	let cur_ssid = ctx.get('u60_wifi', 'repeater', 'ssid') || '';
+	let cur_enc  = ctx.get('u60_wifi', 'repeater', 'encryption') || 'sae-mixed';
+	let cur_key  = ctx.get('u60_wifi', 'repeater', 'key') || '';
+	let cur_bssid = ctx.get('u60_wifi', 'repeater', 'bssid') || '';
+	if (length(cur_ssid) > 0 && p.save_profile !== false) {
+		save_net_profile({ ssid: cur_ssid, bssid: cur_bssid, encryption: cur_enc, key: cur_key });
+	}
+
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : apply_wifi()));
+} else if (cmd == 'prepare') {
+	print(sprintf('%J\n', generate_runtime_configs()));
+} else if (cmd == 'gen-qr') {
+	print(sprintf('%J\n', write_wifi_qr(load_cfg())));
+} else if (cmd == 'nfc-status') {
+	let nfc = load_nfc_cfg();
+	let cfg = load_cfg();
+	let r = cfg.radios['5g'].enabled ? cfg.radios['5g'] : cfg.radios['2g'];
+	print(sprintf('%J\n', { ok: true, enabled: nfc.enabled, ssid: r.ssid, band: cfg.radios['5g'].enabled ? '5G' : '2.4G' }));
+} else if (cmd == 'nfc-toggle') {
+	let en = (args[1] == '1' || args[1] == 'true');
+	save_nfc_cfg(en);
+	let cfg = load_cfg();
+	let hw = sync_nfc_tag(cfg);
+	fs.writefile('/tmp/.u60-force-slow', '1');
+	print(sprintf('%J\n', { ok: !!hw.ok, enabled: en, hw }));
+} else if (cmd == 'set-idle') {
+	let mins = int(args[1] ?? 10);
+	if (mins < 0) mins = 0;
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	if (!ctx.get('u60_wifi', 'global')) ctx.set('u60_wifi', 'global', 'global');
+	ctx.set('u60_wifi', 'global', 'idle_off_min', '' + mins);
+	ctx.commit('u60_wifi');
+	fs.writefile(IDLE_SINCE_FILE, '' + time());
+	if (mins == 0 && fs.access(IDLE_SLEEP_FILE)) {
+		print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : apply_wifi()));
+	} else {
+		fs.writefile('/tmp/.u60-force-slow', '1');
+		print(sprintf('%J\n', { ok: true, idle_off_min: mins, idle_sleeping: !!fs.access(IDLE_SLEEP_FILE) }));
+	}
+} else if (cmd == 'idle-sleep') {
+	if (!has_lock) {
+		print(sprintf('%J\n', run_locked_self('idle-sleep')));
+		exit(0);
+	}
+	let st = get_live_status();
+	let w_cnt = 0;
+	for (let c in (st.clients || [])) {
+		if (!c.wired) w_cnt++;
+	}
+	let any_en = st.radios['2g'].enabled || st.radios['5g'].enabled || st.radios['6g'].enabled;
+	if (st.idle_off_min > 0 && w_cnt == 0 && any_en && !st.idle_sleeping) {
+		fs.writefile(IDLE_SLEEP_FILE, '' + time());
+		fs.unlink(IDLE_SINCE_FILE);
+		let res = generate_runtime_configs();
+		sh_rc('/etc/init.d/u60-wifi stop');
+		if (res.repeater_active) {
+			sleep(2000);
+			sh_rc('/etc/init.d/u60-wifi start');
+		} else if (length(st.clients || []) == 0) {
+			pause_openclash_if_idle();
+		}
+		fs.writefile('/tmp/.u60-force-slow', '1');
+		print('{"ok":true,"idle_sleeping":true}\n');
+	} else {
+		print('{"ok":true,"idle_sleeping":false,"skipped":true}\n');
+	}
+} else if (cmd == 'idle-wake') {
+	if (!fs.access(IDLE_SLEEP_FILE)) {
+		resume_openclash_if_paused();
+		print('{"ok":true,"already_awake":true}\n');
+		exit(0);
+	}
+	fs.unlink(IDLE_SLEEP_FILE);
+	fs.writefile(IDLE_SINCE_FILE, '' + time());
+	resume_openclash_if_paused();
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
+} else if (cmd == 'apply') {
+	print(sprintf('%J\n', has_lock ? apply_wifi() : run_locked_self('apply')));
+} else if (cmd == 'apply-checked') {
+	print(sprintf('%J\n', has_lock ? apply_wifi_checked() : run_locked_self('apply-checked')));
+} else if (cmd == 'toggle') {
+	let band = args[1];
+	let val  = (args[2] == '1' || args[2] == 'true');
+	if (band != '2g' && band != '5g' && band != '6g') {
+		print('{"ok":false,"error":"invalid band"}\n');
+		exit(1);
+	}
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	ctx.set('u60_wifi', `radio_${band}`, 'enabled', val ? '1' : '0');
+
+	// Smart WCN7851 Dual-MAC (#channels <= 2) & WISP Repeater conflict resolution
+	let rep_on = ((ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1') &&
+	             length(ctx.get('u60_wifi', 'repeater', 'ssid') || '') > 0;
+	if (rep_on) {
+		// In WISP repeater mode, wlan0 is upstream STA; only 1 local AP band can run on wlan2
+		if (val) {
+			for (let ob in ['2g', '5g', '6g']) {
+				if (ob != band) ctx.set('u60_wifi', `radio_${ob}`, 'enabled', '0');
+			}
+			ctx.set('u60_wifi', 'repeater', 'ap_band', band);
+		}
+	} else {
+		let e2 = (ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1';
+		let e5 = (ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1';
+		let e6 = (ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1';
+		if (e2 && e5 && e6) {
+			if (band == '6g') {
+				// User just enabled 6G: switch high-band radio from 5G -> 6G (2.4G + 6G 320MHz + RNR!)
+				ctx.set('u60_wifi', 'radio_5g', 'enabled', '0');
+				e5 = false;
+			} else if (band == '5g') {
+				ctx.set('u60_wifi', 'radio_6g', 'enabled', '0');
+				e6 = false;
+			} else {
+				// User enabled 2.4G while 5G + 6G were on: switch to 2.4G + 5G
+				ctx.set('u60_wifi', 'radio_6g', 'enabled', '0');
+				e6 = false;
+			}
+		}
+		if (e2 && e6) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_6g');
+		else if (e5 && e6) ctx.set('u60_wifi', 'global', 'prefer_pair', '5g_6g');
+		else if (e2 && e5) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_5g');
+	}
+	// Note: 6 GHz requires a 6GHz-allowing country code (CN restricts 6 GHz in regdb)
+	if ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1')) {
+		let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
+		if (cc == 'CN' || cc == '00') {
+			ctx.set('u60_wifi', 'global', 'country_code', 'US');
+		}
+	}
+	ctx.commit('u60_wifi');
+	sh_rc('sync');
+	write_wifi_qr(load_cfg());
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : apply_wifi()));
+} else if (cmd == 'set') {
+	let raw = args[1] || fs.stdin.read('all');
+	let payload = json(raw || '{}');
+	if (!payload) {
+		print('{"ok":false,"error":"invalid JSON"}\n');
+		exit(1);
+	}
+	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
+		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+
+	if (payload.country_code && match(payload.country_code, /^[A-Z]{2}$/))
+		ctx.set('u60_wifi', 'global', 'country_code', payload.country_code);
+	if (payload.prefer_pair)
+		ctx.set('u60_wifi', 'global', 'prefer_pair', payload.prefer_pair);
+	if (payload.idle_off_min != null) {
+		let im = int(payload.idle_off_min);
+		if (im < 0) im = 0;
+		ctx.set('u60_wifi', 'global', 'idle_off_min', '' + im);
+	}
+
+	if (payload.radios) {
+		for (let b in ['2g', '5g', '6g']) {
+			let r = payload.radios[b];
+			if (!r) continue;
+			let sec = `radio_${b}`;
+			if (r.enabled != null) ctx.set('u60_wifi', sec, 'enabled', r.enabled ? '1' : '0');
+			if (r.ssid && length(r.ssid) >= 1 && length(r.ssid) <= 32) ctx.set('u60_wifi', sec, 'ssid', r.ssid);
+			if (r.key != null && (r.encryption == 'none' || length(r.key) >= 8)) ctx.set('u60_wifi', sec, 'key', r.key);
+			if (r.encryption) ctx.set('u60_wifi', sec, 'encryption', (b == '6g') ? 'sae' : r.encryption);
+			if (r.channel) ctx.set('u60_wifi', sec, 'channel', '' + int(r.channel));
+			if (r.htmode) ctx.set('u60_wifi', sec, 'htmode', r.htmode);
+			if (b == '5g') {
+				let cur_ch = int(ctx.get('u60_wifi', sec, 'channel') || 36);
+				let cur_ht = ctx.get('u60_wifi', sec, 'htmode') || 'EHT80';
+				let norm_ch = normalize_5g_channel(cur_ch, cur_ht);
+				if (norm_ch != cur_ch) ctx.set('u60_wifi', sec, 'channel', '' + norm_ch);
+			}
+			if (r.txpower) ctx.set('u60_wifi', sec, 'txpower', '' + int(r.txpower));
+			if (r.pwr_type != null) ctx.set('u60_wifi', sec, 'pwr_type', '' + int(r.pwr_type));
+			if (r.hidden != null) ctx.set('u60_wifi', sec, 'hidden', r.hidden ? '1' : '0');
+		}
+	}
+
+	// Enforce WISP 1-radio or Dual-MAC 2-radio hardware concurrency in UCI so UI always reflects reality
+	let rep_on = ((ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1') &&
+	             length(ctx.get('u60_wifi', 'repeater', 'ssid') || '') > 0;
+	let e2 = (ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1';
+	let e5 = (ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1';
+	let e6 = (ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1';
+	if (rep_on) {
+		let apb = ctx.get('u60_wifi', 'repeater', 'ap_band') || '5g';
+		let chosen = (apb == '6g' && e6) ? '6g' : ((apb == '2g' && e2) ? '2g' : (e5 ? '5g' : (e6 ? '6g' : (e2 ? '2g' : ''))));
+		for (let ob in ['2g', '5g', '6g'])
+			ctx.set('u60_wifi', `radio_${ob}`, 'enabled', (ob == chosen) ? '1' : '0');
+		if (chosen) ctx.set('u60_wifi', 'repeater', 'ap_band', chosen);
+	} else {
+		if (e2 && e5 && e6) {
+			let pp = ctx.get('u60_wifi', 'global', 'prefer_pair') || '2g_6g';
+			if (pp == '5g_6g') { ctx.set('u60_wifi', 'radio_2g', 'enabled', '0'); e2 = false; }
+			else if (pp == '2g_5g') { ctx.set('u60_wifi', 'radio_6g', 'enabled', '0'); e6 = false; }
+			else { ctx.set('u60_wifi', 'radio_5g', 'enabled', '0'); e5 = false; }
+		}
+		if (e2 && e6) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_6g');
+		else if (e5 && e6) ctx.set('u60_wifi', 'global', 'prefer_pair', '5g_6g');
+		else if (e2 && e5) ctx.set('u60_wifi', 'global', 'prefer_pair', '2g_5g');
+	}
+	if ((ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1') &&
+	    (ctx.get('u60_wifi', 'global', 'country_code') == 'CN' || ctx.get('u60_wifi', 'global', 'country_code') == '00')) {
+		ctx.set('u60_wifi', 'global', 'country_code', 'US');
+	}
+	ctx.commit('u60_wifi');
+	sh_rc('sync');
+	write_wifi_qr(load_cfg());
+
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(true) : apply_wifi_checked()));
+} else {
+	print('{"ok":false,"error":"unknown command"}\n');
+	exit(1);
+}

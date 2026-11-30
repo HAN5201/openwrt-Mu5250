@@ -1,0 +1,50 @@
+{
+	"luci-app-u60": {
+		"description": "Grant access to ZTE U60 Pro 5G Baseband, Real-time Neighbors, Wi-Fi 7 320MHz, and Screen controls",
+		"read": {
+			"file": {
+				"/tmp/u60-state.json": [ "read" ],
+				"/tmp/u60-voice-state.json": [ "read" ],
+				"/tmp/u60-neighbors.json": [ "read" ],
+				"/tmp/u60-wifi-qr.txt": [ "read" ],
+				"/proc/stat": [ "read" ],
+				"/proc/meminfo": [ "read" ],
+				"/proc/net/arp": [ "read" ],
+				"/proc/[0-9]*/net/arp": [ "read" ],
+				"/proc/sys/net/netfilter/nf_conntrack_count": [ "read" ],
+				"/proc/sys/net/netfilter/nf_conntrack_max": [ "read" ],
+				"/data/openwrt-custom/state/sms_read.dat": [ "read" ],
+				"/data/openwrt-custom/state/themes/index.json": [ "read" ],
+				"/data/openwrt-custom/state/dashboard.json": [ "read" ],
+				"/usr/bin/u60-ctl": [ "exec" ],
+				"/usr/libexec/u60-voiced": [ "exec" ],
+				"/usr/sbin/u60-wifi-mgr": [ "exec" ],
+				"/usr/sbin/u60-bark": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "read", "exec", "stat" ],
+				"system": [ "board", "info" ],
+				"network.interface": [ "dump" ],
+				"network.device": [ "status" ],
+				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints" ]
+			},
+			"uci": [ "u60_wifi", "openclash", "system", "network" ]
+		},
+		"write": {
+			"file": {
+				"/tmp/.u60-wifi-req.json": [ "write" ],
+				"/tmp/.u60-rep-req.json": [ "write" ],
+				"/tmp/.u60-theme-req.json": [ "write" ],
+				"/tmp/.u60-theme-wp.ppm": [ "write" ],
+				"/usr/bin/u60-ctl": [ "exec" ],
+				"/usr/libexec/u60-voiced": [ "exec" ],
+				"/usr/sbin/u60-wifi-mgr": [ "exec" ],
+				"/usr/sbin/u60-bark": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "write", "exec", "remove" ]
+			},
+			"uci": [ "u60_wifi", "openclash", "system" ]
+		}
+	}
+}

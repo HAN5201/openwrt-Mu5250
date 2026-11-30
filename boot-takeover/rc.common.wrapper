@@ -1,0 +1,42 @@
+#!/bin/sh
+# Minimal, failsafe /etc/rc.common hook for ZTE U60 Pro (B31) Custom OpenWrt 25.12.6 boot takeover.
+# Original stock /etc/rc.common is preserved untouched at /etc/rc.common.stock.
+
+if [ "${U60_STOCK_FALLBACK:-0}" != "1" ] && [ "${2:-}" = "boot" ] && [ -d /data/openwrt-custom/boot ]; then
+	if [ ! -f /tmp/.u60-boot-decision ] && [ -x /data/openwrt-custom/boot/decide-boot.sh ]; then
+		/data/openwrt-custom/boot/decide-boot.sh 2>/dev/null || echo "stock" > /tmp/.u60-boot-decision
+	fi
+	if [ "$(cat /tmp/.u60-boot-decision 2>/dev/null)" = "custom" ]; then
+		_u60_base="$(basename "$1")"
+		case "$_u60_base" in
+			S02rpmb.init|rpmb.init|\
+			S03*|data-config-restore.init|dataipa.init|ipa_fws.init|smem-mailbox.init|tftp-server.init|user_permissions.init|\
+			S04*|pcie.init|qce50.init|usb.init|\
+			S05qrng.init|qrng.init|S05tz_log.init|tz_log.init|\
+			S06smcinvoke.init|smcinvoke.init|\
+			S07qcedev.init|qcedev.init|S07sfsconfig.init|sfsconfig.init|\
+			S09boot|boot|S09qseecomd.init|qseecomd.init|S09ssgtzd.init|ssgtzd.init|\
+			S10wlan-cnss.init|wlan-cnss.init|\
+			S11sysctl|sysctl|\
+			S12rmtstorage.init|rmtstorage.init|\
+			S15init-mss.init|init-mss.init|\
+			S16proxy_vote.init|proxy_vote.init|\
+			S20reboot-daemon.init|reboot-daemon.init|\
+			S50qwesd.init|qwesd.init)
+				;;
+			S98postboot.init|postboot.init)
+				. /etc/rc.common.stock
+				if [ -x /data/openwrt-custom/boot/launch-custom.sh ]; then
+					nohup /data/openwrt-custom/boot/launch-custom.sh >/data/openwrt-custom/state/boot.log 2>&1 </dev/null &
+				fi
+				exit 0
+				;;
+			*)
+				echo "$1" >> /tmp/.u60-skipped-rcd
+				exit 0
+				;;
+		esac
+	fi
+fi
+
+. /etc/rc.common.stock

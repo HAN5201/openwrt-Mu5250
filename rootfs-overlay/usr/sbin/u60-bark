@@ -1,0 +1,549 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-or-later
+// u60-bark: Automatic Incoming SMS -> iOS Bark Push Forwarder for ZTE U60 Pro (OpenWrt 25.12.6)
+
+import * as fs from 'fs';
+
+const CFG_FILE   = '/data/openwrt-custom/state/bark.json';
+const SEEN_FILE  = '/data/openwrt-custom/state/bark-seen.json';
+const HIST_FILE  = '/data/openwrt-custom/state/bark-history.json';
+const LEGACY_HIST = '/tmp/u60-bark-history.json';
+const IDX_CACHE  = '/tmp/u60-bark-idx.txt';
+const WAIT_FILE  = '/tmp/u60-bark-multipart-wait.json';
+const WOKEN_FILE = '/tmp/u60-bark-woken.json';
+const RETRY_FILE = '/tmp/u60-bark-retries.json';
+
+function safe_json(raw, fallback) {
+	if (type(raw) != 'string' || length(trim(raw)) == 0)
+		return fallback;
+	try {
+		let v = json(raw);
+		return (v != null) ? v : fallback;
+	} catch (e) {
+		return fallback;
+	}
+}
+
+function sh(cmd) {
+	let p = fs.popen(cmd + ' 3>&- 2>/dev/null', 'r');
+	if (!p) return '';
+	let out = p.read('all') || '';
+	p.close();
+	return trim(out);
+}
+
+function normalize_bark_inputs(server, key) {
+	server = trim('' + (server || ''));
+	key    = trim('' + (key || ''));
+
+	// Allow user to paste a full Bark URL like https://api.day.app/AbCdEfGh123456/ directly into key or server!
+	let m = match(key, /^(https?:\/\/[^\/]+)\/+([^\/? \t\r\n]+)/);
+	if (m) {
+		server = m[1];
+		key = m[2];
+	} else if ((m = match(server, /^(https?:\/\/[^\/]+)\/+([A-Za-z0-9_-]{12,})\/?$/)) && !key) {
+		server = m[1];
+		key = m[2];
+	}
+	if (!server) server = 'https://api.day.app';
+	server = replace(server, /\/+$/, '');
+	if (!match(server, /^https?:\/\//)) server = 'https://' + server;
+	return { server, device_key: key };
+}
+
+function load_cfg() {
+	let raw = fs.readfile(CFG_FILE);
+	let j = raw ? safe_json(raw, {}) : {};
+	let nk = normalize_bark_inputs(j.server || 'https://api.day.app', j.device_key || '');
+	return {
+		enabled: !!j.enabled,
+		server: nk.server,
+		device_key: nk.device_key,
+		level: j.level || 'timeSensitive',
+		sound: j.sound || '',
+		group: j.group || 'U60Pro短信',
+		auto_copy_code: (j.auto_copy_code !== false),
+		auto_delete_pushed: !!j.auto_delete_pushed,
+		include_device_tag: (j.include_device_tag !== false)
+	};
+}
+
+function save_cfg(c) {
+	fs.mkdir('/data/openwrt-custom/state');
+	fs.writefile(CFG_FILE + '.tmp', sprintf('%J\n', c));
+	fs.rename(CFG_FILE + '.tmp', CFG_FILE);
+}
+
+function load_seen() {
+	let j = safe_json(fs.readfile(SEEN_FILE) || '{}', {});
+	return (type(j) == 'object') ? j : {};
+}
+
+function load_woken() {
+	let j = safe_json(fs.readfile(WOKEN_FILE) || '{}', {});
+	return (type(j) == 'object') ? j : {};
+}
+
+function save_woken(woken) {
+	let ks = keys(woken);
+	if (length(ks) > 200) {
+		sort(ks, (a, b) => (woken[b] || 0) - (woken[a] || 0));
+		let trimmed = {};
+		for (let i = 0; i < 150; i++) trimmed[ks[i]] = woken[ks[i]];
+		woken = trimmed;
+	}
+	fs.writefile(WOKEN_FILE + '.tmp', sprintf('%J\n', woken));
+	fs.rename(WOKEN_FILE + '.tmp', WOKEN_FILE);
+}
+
+function save_seen(seen) {
+	// Keep at most 200 recent fingerprints so file stays tiny
+	let ks = keys(seen);
+	if (length(ks) > 200) {
+		sort(ks, (a, b) => (seen[b] || 0) - (seen[a] || 0));
+		let trimmed = {};
+		for (let i = 0; i < 150; i++) trimmed[ks[i]] = seen[ks[i]];
+		seen = trimmed;
+	}
+	fs.mkdir('/data/openwrt-custom/state');
+	fs.writefile(SEEN_FILE + '.tmp', sprintf('%J\n', seen));
+	fs.rename(SEEN_FILE + '.tmp', SEEN_FILE);
+}
+
+function sanitize_utf8(s) {
+	if (type(s) != 'string' || length(s) == 0) return '';
+	let out = '';
+	let n = length(s);
+	let i = 0;
+	while (i < n) {
+		let b0 = ord(s, i);
+		if (b0 < 0x80) {
+			if (b0 >= 0x20 || b0 == 0x0a || b0 == 0x09) out += substr(s, i, 1);
+			i += 1;
+		} else if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n && (ord(s, i + 1) & 0xC0) == 0x80) {
+			out += substr(s, i, 2);
+			i += 2;
+		} else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n && (ord(s, i + 1) & 0xC0) == 0x80 && (ord(s, i + 2) & 0xC0) == 0x80) {
+			out += substr(s, i, 3);
+			i += 3;
+		} else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n && (ord(s, i + 1) & 0xC0) == 0x80 && (ord(s, i + 2) & 0xC0) == 0x80 && (ord(s, i + 3) & 0xC0) == 0x80) {
+			out += substr(s, i, 4);
+			i += 4;
+		} else {
+			i += 1;
+		}
+	}
+	return out;
+}
+
+function load_hist() {
+	let raw = fs.readfile(HIST_FILE) || fs.readfile(LEGACY_HIST) || '[]';
+	let j = safe_json(raw, []);
+	if (type(j) != 'array') return [];
+	let clean = [];
+	for (let it in j) {
+		if (type(it) != 'object') continue;
+		push(clean, {
+			...it,
+			sender: sanitize_utf8('' + (it.sender ?? '')),
+			preview: sanitize_utf8('' + (it.preview ?? '')),
+			detail: sanitize_utf8('' + (it.detail ?? ''))
+		});
+	}
+	return clean;
+}
+
+function push_hist_entry(entry) {
+	let arr = [ entry ];
+	for (let it in load_hist()) {
+		if (length(arr) < 20) push(arr, it);
+	}
+	fs.mkdir('/data/openwrt-custom/state');
+	fs.writefile(HIST_FILE + '.tmp', sprintf('%J\n', arr));
+	fs.rename(HIST_FILE + '.tmp', HIST_FILE);
+}
+
+function msg_fingerprint(m) {
+	let txt = '' + (m.text || '');
+	let head = substr(txt, 0, 48);
+	return `${m.sender || ''}|${m.time || ''}|${length(txt)}|${head}`;
+}
+
+function send_bark_push(cfg, title, subtitle, body, otp_code, extra_opts) {
+	if (!cfg.device_key) {
+		return { ok: false, error: '未填写 Bark Device Key' };
+	}
+
+	let keys_list = [];
+	for (let k in split(cfg.device_key, /[ \t\r\n,;]+/)) {
+		let tk = trim(k);
+		if (length(tk) > 0) push(keys_list, tk);
+	}
+	if (length(keys_list) == 0) {
+		return { ok: false, error: 'Bark Device Key 为空' };
+	}
+
+	let opts = extra_opts || {};
+	let payload = {
+		title: title || '新短信通知',
+		body: body || '',
+		group: opts.group || cfg.group || 'U60Pro短信',
+		level: opts.level || cfg.level || 'timeSensitive',
+		isArchive: 1
+	};
+	if (length(keys_list) == 1) payload.device_key = keys_list[0];
+	else payload.device_keys = keys_list;
+
+	if (subtitle) payload.subtitle = subtitle;
+	if (opts.sound || cfg.sound) payload.sound = opts.sound || cfg.sound;
+	if (opts.call) payload.call = '' + opts.call;
+	if (otp_code && cfg.auto_copy_code) {
+		payload.copy = '' + otp_code;
+		payload.autoCopy = 1;
+	}
+
+	let req_path = `/tmp/.u60-bark-req-${time()}.json`;
+	fs.writefile(req_path, sprintf('%J', payload));
+	let url = `${cfg.server}/push`;
+	let sq_url = "'" + replace(url, "'", "'\\''") + "'";
+	let raw = sh(`curl -sS --connect-timeout 4 -m 8 -w '\n__HTTP_CODE__:%{http_code}' -X POST ${sq_url} -H 'Content-Type: application/json; charset=utf-8' --data-binary @${req_path}`);
+	fs.unlink(req_path);
+
+	let http_code = 0;
+	let body_resp = '';
+	let marker = '__HTTP_CODE__:';
+	let pos = rindex(raw || '', marker);
+	if (pos >= 0) {
+		body_resp = trim(substr(raw, 0, pos));
+		http_code = int(trim(substr(raw, pos + length(marker))));
+	} else {
+		body_resp = trim(raw || '');
+	}
+	let rj = safe_json(body_resp, {});
+	if (type(rj) != 'object') rj = {};
+	let ok = (http_code == 200 && (rj.code == 200 || rj.code == null));
+	if (rj.code != null && rj.code != 200) ok = false;
+
+	let err_detail = rj.message;
+	if (!err_detail) {
+		if (ok) err_detail = 'pushed';
+		else if (http_code == 0) err_detail = '网络不可达或连接 Bark 服务器超时';
+		else err_detail = utf8_trunc(replace(body_resp, /[\r\n\t]+/g, ' '), 80) || `HTTP ${http_code}`;
+	}
+
+	return {
+		ok,
+		http_code,
+		message: err_detail
+	};
+}
+
+function get_wms_index_sig() {
+	let parts = [];
+	let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw') || '{}', {});
+	for (let it in (rj.items || [])) {
+		if (it && it.storage != null && it.index != null)
+			push(parts, `${it.storage}:${it.index}`);
+	}
+	return join(',', parts);
+}
+
+function seed_existing_as_seen() {
+	let sms_res = safe_json(sh('/usr/bin/u60-ctl sms-list') || '{}', {});
+	let seen = load_seen();
+	let woken = load_woken();
+	let now = time();
+	for (let m in (sms_res.messages || [])) {
+		let fp = msg_fingerprint(m);
+		seen[fp] = now;
+		woken[fp] = now;
+	}
+	save_seen(seen);
+	save_woken(woken);
+	fs.writefile(IDX_CACHE, get_wms_index_sig());
+}
+
+function utf8_trunc(s, max_bytes) {
+	if (!s || length(s) <= max_bytes) return s || '';
+	let end = max_bytes;
+	while (end > 0 && (ord(s, end) & 0xC0) == 0x80) end--;
+	return substr(s, 0, end);
+}
+
+function push_sms_item(cfg, m, record_hist) {
+	let sender = m.sender || '未知号码';
+	let code   = m.code || '';
+	let title  = code ? `🔑 验证码 ${code} · ${sender}` : `📩 短信 · ${sender}`;
+	let sub    = '';
+	if (m.time && cfg.include_device_tag) sub = `${m.time} · U60 Pro`;
+	else if (m.time) sub = m.time;
+	else if (cfg.include_device_tag) sub = 'ZTE U60 Pro';
+
+	let res = send_bark_push(cfg, title, sub, m.text || '(空内容)', code);
+	if (record_hist !== false) {
+		let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
+		push_hist_entry({
+			push_time: now_str,
+			sender,
+			sms_time: m.time || '',
+			code,
+			preview: utf8_trunc(m.text || '', 90),
+			ok: res.ok,
+			http_code: res.http_code,
+			detail: res.message
+		});
+	}
+	return res;
+}
+
+let cmd = ARGV[0] || 'status';
+
+if (cmd == 'status') {
+	print(sprintf('%J\n', {
+		ok: true,
+		config: load_cfg(),
+		history: load_hist()
+	}));
+} else if (cmd == 'set') {
+	let in_raw = ARGV[1] || fs.stdin.read('all');
+	let p = safe_json(in_raw || '{}', null);
+	if (!p || type(p) != 'object') {
+		print('{"ok":false,"error":"invalid JSON"}\n');
+		exit(1);
+	}
+	let prev = load_cfg();
+	let nk = normalize_bark_inputs(p.server ?? prev.server, p.device_key ?? prev.device_key);
+	let next = {
+		enabled: (p.enabled != null) ? !!p.enabled : prev.enabled,
+		server: nk.server,
+		device_key: nk.device_key,
+		level: p.level || prev.level || 'timeSensitive',
+		sound: (p.sound != null) ? ('' + p.sound) : prev.sound,
+		group: (p.group != null && length(trim('' + p.group)) > 0) ? trim('' + p.group) : 'U60Pro短信',
+		auto_copy_code: (p.auto_copy_code != null) ? !!p.auto_copy_code : prev.auto_copy_code,
+		auto_delete_pushed: (p.auto_delete_pushed != null) ? !!p.auto_delete_pushed : prev.auto_delete_pushed,
+		include_device_tag: (p.include_device_tag != null) ? !!p.include_device_tag : prev.include_device_tag
+	};
+	save_cfg(next);
+
+	// When newly enabled (or first time), archive existing old inbox SMS so we only push new incoming SMS
+	if (next.enabled && (!prev.enabled || !fs.access(SEEN_FILE)) && !p.push_existing) {
+		seed_existing_as_seen();
+	}
+
+	print(sprintf('%J\n', { ok: true, config: next, history: load_hist() }));
+} else if (cmd == 'test') {
+	let cfg = load_cfg();
+	if (ARGV[1]) {
+		let ov = safe_json(ARGV[1], null);
+		if (type(ov) == 'object') {
+			let nk = normalize_bark_inputs(ov.server ?? cfg.server, ov.device_key ?? cfg.device_key);
+			cfg.server = nk.server;
+			cfg.device_key = nk.device_key;
+			if (ov.level) cfg.level = ov.level;
+			if (ov.sound != null) cfg.sound = ov.sound;
+			if (ov.group) cfg.group = ov.group;
+			if (ov.auto_copy_code != null) cfg.auto_copy_code = !!ov.auto_copy_code;
+		}
+	}
+	let now_s = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
+	let res = send_bark_push(
+		cfg,
+		'🔑 验证码 849206 · U60 Pro 测试',
+		`${now_s} · 短信自动转发就绪`,
+		'【U60 Pro】Bark 短信收件实时通知测试成功！收到新短信将自动秒推至手机，验证码自动提取复制。示例验证码：849206',
+		'849206'
+	);
+	push_hist_entry({
+		push_time: now_s,
+		sender: '系统测试',
+		sms_time: now_s,
+		code: '849206',
+		preview: 'Bark 短信收件实时通知测试',
+		ok: res.ok,
+		http_code: res.http_code,
+		detail: res.message
+	});
+	print(sprintf('%J\n', res));
+} else if (cmd == 'push-msg') {
+	let cfg = load_cfg();
+	let m = safe_json(ARGV[1] || '{}', {});
+	if (type(m) != 'object' || !m.text) {
+		print('{"ok":false,"error":"短信内容为空"}\n');
+		exit(1);
+	}
+	let res = push_sms_item(cfg, m);
+	if (res.ok) {
+		let seen = load_seen();
+		seen[msg_fingerprint(m)] = time();
+		save_seen(seen);
+	}
+	print(sprintf('%J\n', res));
+} else if (cmd == 'push-call') {
+	let cfg = load_cfg();
+	if (!cfg.enabled || !cfg.device_key) {
+		print('{"ok":false,"skipped":true}\n');
+		exit(0);
+	}
+	let kind = ARGV[1] || 'incoming';
+	let num  = sanitize_utf8(trim('' + (ARGV[2] || '未知号码'))) || '未知号码';
+	let dur_s = int(ARGV[3] || 0);
+	let now_s = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
+	let sub = cfg.include_device_tag ? `${now_s} · ZTE U60 Pro` : now_s;
+	let title, body, opts, preview_txt;
+	if (kind == 'voicemail') {
+		title = `📼 语音信箱新留言 · ${num}`;
+		body  = `收到来自 ${num} 的语音留言${dur_s > 0 ? `（时长 ${dur_s} 秒）` : ''}，可在 Web 语音信箱在线收听或下载。`;
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive' };
+		preview_txt = `[语音留言] ${num}${dur_s > 0 ? ` (${dur_s}s)` : ''}`;
+	} else if (kind == 'missed') {
+		title = `📵 未接来电 · ${num}`;
+		body  = `来自 ${num} 的未接来电，可在 Web 控制台或机身通话记录查看并回拨。`;
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive' };
+		preview_txt = `[未接来电] ${num}`;
+	} else {
+		title = `📞 来电提醒 · ${num}`;
+		body  = `ZTE U60 Pro 正在振铃，可通过 SIP 话机、Web 控制台或机身小屏接听/挂断。`;
+		opts  = { group: 'U60Pro通话', level: 'timeSensitive', call: '1' };
+		preview_txt = `[来电振铃] ${num}`;
+	}
+	let res = send_bark_push(cfg, title, sub, body, '', opts);
+	push_hist_entry({
+		push_time: now_s,
+		sender: num,
+		sms_time: now_s,
+		code: '',
+		preview: preview_txt,
+		ok: res.ok,
+		http_code: res.http_code,
+		detail: res.message
+	});
+	print(sprintf('%J\n', res));
+} else if (cmd == 'check') {
+	let cfg = load_cfg();
+	if (!cfg.enabled || !cfg.device_key) {
+		exit(0);
+	}
+
+	let cur_idx_sig = get_wms_index_sig();
+	let prev_idx_sig = trim(fs.readfile(IDX_CACHE) || '');
+	let wait_map = safe_json(fs.readfile(WAIT_FILE) || '{}', {});
+	if (type(wait_map) != 'object') wait_map = {};
+	let retry_map = safe_json(fs.readfile(RETRY_FILE) || '{}', {});
+	if (type(retry_map) != 'object') retry_map = {};
+	let has_waiting = (length(keys(wait_map)) > 0) || (length(keys(retry_map)) > 0);
+
+	// Fast exit (<40ms) if no SMS slot changed and no multipart/retry SMS is pending
+	if (cur_idx_sig == prev_idx_sig && !has_waiting) {
+		exit(0);
+	}
+	if (cur_idx_sig == '') {
+		fs.writefile(IDX_CACHE, '');
+		fs.unlink(RETRY_FILE);
+		exit(0);
+	}
+
+	let sms_res = safe_json(sh('/usr/bin/u60-ctl sms-list') || '{}', {});
+	let msgs = sms_res.messages || [];
+	let seen = load_seen();
+	let woken = load_woken();
+	let seen_dirty = false;
+	let all_settled = true;
+	let next_wait = {};
+	let next_retry = {};
+	let now = time();
+	let pushed_cnt = 0;
+	const BACKOFF_SEC = [ 12, 30, 60, 150, 300 ];
+
+	// Process oldest-to-newest so chronological order on iPhone is natural
+	for (let i = length(msgs) - 1; i >= 0; i--) {
+		let m = msgs[i];
+		// If multipart long SMS is still missing segments, wait up to 12 seconds BEFORE waking screen or pushing
+		if (m.part_total > 1 && m.complete === false) {
+			let wk = `${m.sender}_${m.ref_id}_${m.part_total}`;
+			let first_wait = wait_map[wk] || now;
+			if (now - first_wait < 12) {
+				next_wait[wk] = first_wait;
+				all_settled = false;
+				continue;
+			}
+		}
+
+		let fp = msg_fingerprint(m);
+		if (seen[fp]) continue;
+
+		// Wake up Small Screen AT MOST ONCE per unique SMS (never on Bark push retries!)
+		if (!woken[fp]) {
+			woken[fp] = now;
+			save_woken(woken);
+			system('(/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json) 3>&-');
+			fs.writefile('/tmp/u60-wake-sms', fp + '\n');
+			system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
+		}
+
+		let rt = (type(retry_map[fp]) == 'object') ? retry_map[fp] : { tries: 0, next_ts: 0 };
+		if (rt.next_ts > now) {
+			next_retry[fp] = rt;
+			all_settled = false;
+			continue;
+		}
+
+		let r = push_sms_item(cfg, m, rt.tries == 0);
+		if (r.ok) {
+			if (rt.tries > 0) {
+				// Record final successful retry in history as well
+				let now_str = trim(sh("date '+%Y-%m-%d %H:%M:%S'"));
+				push_hist_entry({
+					push_time: now_str,
+					sender: m.sender || '未知号码',
+					sms_time: m.time || '',
+					code: m.code || '',
+					preview: utf8_trunc(m.text || '', 90),
+					ok: true,
+					http_code: r.http_code,
+					detail: 'pushed (retry)'
+				});
+			}
+			seen[fp] = now;
+			seen_dirty = true;
+			pushed_cnt++;
+			if (cfg.auto_delete_pushed && m.ids && length(m.ids) > 0) {
+				let csv = join(',', m.ids);
+				sh(`/usr/bin/u60-ctl sms-delete '${replace(csv, /[^0-9a-z:,]/g, '')}'`);
+				cur_idx_sig = get_wms_index_sig();
+			}
+		} else {
+			let ntries = int(rt.tries || 0) + 1;
+			if (ntries >= 6) {
+				// Give up after 6 attempts (~9 min offline) so offline SIMs do not spin curl forever
+				seen[fp] = now;
+				seen_dirty = true;
+			} else {
+				let delay_s = BACKOFF_SEC[ntries - 1] || 300;
+				next_retry[fp] = { tries: ntries, next_ts: now + delay_s };
+				all_settled = false;
+			}
+		}
+	}
+
+	if (seen_dirty) save_seen(seen);
+	if (length(keys(next_wait)) > 0) fs.writefile(WAIT_FILE, sprintf('%J', next_wait));
+	else fs.unlink(WAIT_FILE);
+	if (length(keys(next_retry)) > 0) fs.writefile(RETRY_FILE, sprintf('%J', next_retry));
+	else fs.unlink(RETRY_FILE);
+
+	if (all_settled) {
+		fs.writefile(IDX_CACHE, cur_idx_sig);
+	}
+	if (pushed_cnt > 0) {
+		// Trigger immediate slow refresh in u60-modemd so screen & LuCI reflect latest SMS
+		fs.writefile('/tmp/.u60-force-slow', '1');
+	}
+	print(sprintf('%J\n', { ok: true, pushed: pushed_cnt }));
+} else if (cmd == 'seed') {
+	seed_existing_as_seen();
+	print('{"ok":true,"seeded":true}\n');
+} else {
+	print('{"ok":false,"error":"unknown command"}\n');
+	exit(1);
+}

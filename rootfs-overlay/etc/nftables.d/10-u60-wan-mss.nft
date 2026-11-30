@@ -1,0 +1,13 @@
+# Bidirectional TCP MSS clamping for ZTE U60 Pro 5G WAN (rmnet_data0)
+# Covers both bridged LAN/Wi-Fi forwarding and local/OpenClash TPROXY egress SYNs
+# (fw4's built-in mangle_forward omits oifname "rmnet_data0" when network.wan uses proto 'none')
+
+chain mangle_forward_u60_mss {
+	type filter hook forward priority mangle + 1; policy accept;
+	oifname "rmnet_data0" tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment "!u60: WAN egress TCP MSS clamping"
+}
+
+chain mangle_postrouting_u60_mss {
+	type filter hook postrouting priority mangle + 1; policy accept;
+	oifname "rmnet_data0" tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment "!u60: WAN local/TPROXY egress TCP MSS clamping"
+}

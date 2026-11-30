@@ -1,0 +1,321 @@
+#!/bin/sh
+# Multi-Gigabit Wi-Fi 7 (WCN7851) + SDX75 4-Core SMP / TSO / PCIe Gen3 / DDR DCVS Tuner
+set -u
+
+MODE="${1:-all}"
+
+tune_ini_file() {
+	f="$1"
+	[ -f "$f" ] && [ ! -L "$f" ] || return 0
+	# Single-pass POSIX awk update (preserves inode/mode via cat redirect, works with any BusyBox awk):
+	# - Unlock 6 GHz 320 MHz EHT (oem_6g_support_disable=0, BandCapability=7)
+	# - Disable dead IPA WDI3 hijack in OpenWrt bridge mode (gIPAConfig=0, hostArpOffload=0, hostNSOffload=0)
+	# - Enable WCN7851 hardware TCP Segmentation Offload + GRO + FISA (TSOEnable=1, GROEnable=1, dp_rx_fisa_enable=1)
+	# - Expand host TX descriptor rings 8x (512 -> 4096) so Wi-Fi 7 160/320MHz A-MPDU never starves
+	# - Lower packet-rate bus-bandwidth thresholds (600 / 1500) so 64KB TSO/GRO super-frames vote PCIe Gen3 + high SNOC/DDR
+	# - Pin dp_rx_threads onto CPU1..CPU3 (0xe = 14) away from CPU0
+	awk '
+	BEGIN {
+		kv["oem_6g_support_disable"] = "0"
+		kv["BandCapability"] = "7"
+		kv["gIPAConfig"] = "0"
+		kv["hostArpOffload"] = "0"
+		kv["hostNSOffload"] = "0"
+		kv["TSOEnable"] = "1"
+		kv["GROEnable"] = "1"
+		kv["dp_rx_fisa_enable"] = "1"
+		kv["gRuntimePM"] = "2"
+		kv["gRuntimePMDelay"] = "500"
+		kv["dp_tx_desc"] = "2048"
+		kv["dp_tx_ext_desc"] = "2048"
+		kv["dp_tx_compl_ring_size"] = "2048"
+		kv["gBusBandwidthHighThreshold"] = "600"
+		kv["gBusBandwidthVeryHighThreshold"] = "1500"
+		kv["RX_THREAD_CPU_AFFINITY_MASK"] = "14"
+		kv["RX_THREAD_UL_CPU_AFFINITY_MASK"] = "14"
+		order[1]  = "oem_6g_support_disable"
+		order[2]  = "BandCapability"
+		order[3]  = "gIPAConfig"
+		order[4]  = "hostArpOffload"
+		order[5]  = "hostNSOffload"
+		order[6]  = "TSOEnable"
+		order[7]  = "GROEnable"
+		order[8]  = "dp_rx_fisa_enable"
+		order[9]  = "gRuntimePM"
+		order[10] = "gRuntimePMDelay"
+		order[11] = "dp_tx_desc"
+		order[12] = "dp_tx_ext_desc"
+		order[13] = "dp_tx_compl_ring_size"
+		order[14] = "gBusBandwidthHighThreshold"
+		order[15] = "gBusBandwidthVeryHighThreshold"
+		order[16] = "RX_THREAD_CPU_AFFINITY_MASK"
+		order[17] = "RX_THREAD_UL_CPU_AFFINITY_MASK"
+		n_keys = 17
+		printed_end = 0
+	}
+	{
+		line = $0
+		sub(/\r$/, "", line)
+		if (line == "END" && !printed_end) {
+			for (i = 1; i <= n_keys; i++) {
+				k = order[i]
+				if (!seen[k]) {
+					print k "=" kv[k]
+					seen[k] = 1
+				}
+			}
+			print "END"
+			printed_end = 1
+			next
+		}
+		eq = index(line, "=")
+		if (eq > 1 && substr(line, 1, 1) != "#") {
+			k = substr(line, 1, eq - 1)
+			gsub(/[ \t]+$/, "", k)
+			if (k in kv) {
+				if (!seen[k]) {
+					print k "=" kv[k]
+					seen[k] = 1
+				}
+				next
+			}
+		}
+		print line
+	}
+	END {
+		if (!printed_end) {
+			for (i = 1; i <= n_keys; i++) {
+				k = order[i]
+				if (!seen[k]) print k "=" kv[k]
+			}
+		}
+	}
+	' "$f" > "${f}.tmp" 2>/dev/null && [ -s "${f}.tmp" ] && cat "${f}.tmp" > "$f" 2>/dev/null
+	rm -f "${f}.tmp" 2>/dev/null || :
+}
+
+tune_ini_all() {
+	if [ ! -f /data/openwrt-custom/state/WCNSS_qcom_cfg.ini ]; then
+		for _src in \
+			/data/openwrt-custom/state/WCNSS_qcom_cfg.ini.stock \
+			/proc/1/root/etc/misc/wifi/WCNSS_qcom_cfg.ini \
+			/etc/misc/wifi/WCNSS_qcom_cfg.ini
+		do
+			if [ -f "$_src" ]; then
+				mkdir -p /data/openwrt-custom/state 2>/dev/null || :
+				cp -f "$_src" /data/openwrt-custom/state/WCNSS_qcom_cfg.ini 2>/dev/null && break
+			fi
+		done
+	fi
+	# IMPORTANT: Never mutate Stock's /etc/misc/wifi/WCNSS_qcom_cfg.ini directly on /zteoverlay!
+	# Stock ZTE OS requires gIPAConfig=0x46d + TSOEnable=0 for ipacm HW offload; launch-custom.sh
+	# bind-mounts /data/openwrt-custom/state/WCNSS_qcom_cfg.ini in RAM only when booting OpenWrt.
+	for ini in \
+		/data/openwrt-custom/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini \
+		/data/openwrt-custom/state/WCNSS_qcom_cfg.ini
+	do
+		tune_ini_file "$ini"
+	done
+}
+
+tune_runtime() {
+	# 0. Ensure btpower.ko is bound on soc:bt_wcn7850 so all 5 WCN7851 RPMh regulators
+	#    reach state_synced=1 (required for SDX75 AOSS/CXSD/DDR deep system sleep!)
+	if [ ! -e /sys/bus/platform/drivers/bt_power ] && [ -x /proc/1/root/sbin/insmod ]; then
+		chroot /proc/1/root /sbin/insmod /lib/modules/bt/btpower.ko >/dev/null 2>&1 || :
+	fi
+	[ -w /sys/power/wake_unlock ] && { echo "dummy_vote_for_reboot" > /sys/power/wake_unlock; } 2>/dev/null || :
+
+	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851
+	if [ -w /sys/module/wlan/parameters/pcie_gen_speed ]; then
+		echo 3 > /sys/module/wlan/parameters/pcie_gen_speed 2>/dev/null || :
+	fi
+
+	# 2. Qualcomm SDX75 CPU scheduler, LPM s2idle & LPDDR4X/LPDDR5 Bus DCVS
+	#    On external USB power: boost RT clamp to 1024 + disable deep C-states/ASPM for max multi-Gbps throughput.
+	#    On battery/OTG power: reset RT clamp to 0 + enable deep C-states, PCIe L1.2 ASPM & low DDR floor.
+	[ -w /sys/power/mem_sleep ] && { echo s2idle > /sys/power/mem_sleep; } 2>/dev/null || :
+	[ -w /sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled ] && \
+		{ echo N > /sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled; } 2>/dev/null || :
+	{ echo 0 > /proc/sys/vm/compaction_proactiveness; } 2>/dev/null || :
+
+	usb_ext="$(cat /sys/class/power_supply/usb/online 2>/dev/null || echo 0)"
+	case "$(cat /sys/class/typec/port0/power_role 2>/dev/null || :)" in
+		*"[source]"*) usb_ext="0" ;;
+	esac
+	ddr_idle_mbps=762
+	if [ "$usb_ext" = "1" ]; then
+		ddr_idle_mbps=1600
+		{ echo 1024 > /proc/sys/kernel/sched_util_clamp_min_rt_default; } 2>/dev/null || :
+	else
+		{ echo 0 > /proc/sys/kernel/sched_util_clamp_min_rt_default; } 2>/dev/null || :
+	fi
+	if [ -d /sys/devices/system/cpu/cpufreq/policy0 ]; then
+		{ echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor; } 2>/dev/null || :
+		if [ "$usb_ext" = "1" ]; then
+			{ echo 1324800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq; } 2>/dev/null || :
+			for c in /sys/devices/system/cpu/cpu[0-3]/cpuidle; do
+				[ -w "$c/state1/disable" ] && { echo 1 > "$c/state1/disable"; } 2>/dev/null || :
+				[ -w "$c/state2/disable" ] && { echo 1 > "$c/state2/disable"; } 2>/dev/null || :
+			done
+			[ -w /sys/module/pcie_aspm/parameters/policy ] && { echo performance > /sys/module/pcie_aspm/parameters/policy; } 2>/dev/null || :
+			for af in /sys/bus/pci/devices/0000:01:00.0/link/*aspm*; do
+				[ -w "$af" ] && { echo 0 > "$af"; } 2>/dev/null || :
+			done
+		else
+			{ echo 691200 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq; } 2>/dev/null || :
+			for c in /sys/devices/system/cpu/cpu[0-3]/cpuidle; do
+				[ -w "$c/state1/disable" ] && { echo 0 > "$c/state1/disable"; } 2>/dev/null || :
+				[ -w "$c/state2/disable" ] && { echo 0 > "$c/state2/disable"; } 2>/dev/null || :
+			done
+			[ -w /sys/module/pcie_aspm/parameters/policy ] && { echo powersupersave > /sys/module/pcie_aspm/parameters/policy; } 2>/dev/null || :
+			for af in /sys/bus/pci/devices/0000:01:00.0/link/*aspm*; do
+				[ -w "$af" ] && { echo 1 > "$af"; } 2>/dev/null || :
+			done
+		fi
+		[ -w /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us ] && \
+			{ echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us; } 2>/dev/null || :
+		[ -w /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us ] && \
+			{ echo 10000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us; } 2>/dev/null || :
+		[ -w /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us ] && \
+			{ echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us; } 2>/dev/null || :
+	fi
+	for ddrbw in /sys/devices/system/cpu/bus_dcvs/DDR/*bwmon-ddr; do
+		[ -d "$ddrbw" ] || continue
+		echo 4 > "$ddrbw/sample_ms" 2>/dev/null || :
+		echo 68 > "$ddrbw/io_percent" 2>/dev/null || :
+		echo 20 > "$ddrbw/hist_memory" 2>/dev/null || :
+		echo 80 > "$ddrbw/down_thres" 2>/dev/null || :
+		echo 0 > "$ddrbw/guard_band_mbps" 2>/dev/null || :
+		echo 250 > "$ddrbw/up_scale" 2>/dev/null || :
+		echo "$ddr_idle_mbps" > "$ddrbw/idle_mbps" 2>/dev/null || :
+		echo 48 > "$ddrbw/window_ms" 2>/dev/null || :
+	done
+
+	# 3. Distribute WCN7851 PCIe MSI DP & CE interrupts across all 4 Cortex-A55 cores
+	#    (On ARM64 GICv3, default affinity 0xf delivers 100% of interrupts to CPU0!)
+	idx=0
+	for irq in $(awk -F: '/pci0_wlan_grp_dp_|pci0_wlan_ce_/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+		case $((idx % 4)) in
+			0) mask=2 ;; # CPU1
+			1) mask=4 ;; # CPU2
+			2) mask=8 ;; # CPU3
+			*) mask=1 ;; # CPU0
+		esac
+		echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
+		idx=$((idx + 1))
+	done
+	for irq in $(awk -F: '/[[:space:]](ipa|mhi)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+		echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
+	done
+	# Pin DWC3 SuperSpeedPlus USB Gadget IRQ to CPU1 (away from CPU0 system/GSI & CPU2-3 NCM RPS)
+	for irq in $(awk -F: '/[[:space:]]dwc3$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+		echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
+	done
+
+	# 4. Enable Multi-Core RPS / RFS / XPS + FQ-CoDel AQM across Wi-Fi, USB NCM & 5G RMNET queues
+	sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
+	echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || :
+	for wdev in wlan0 wlan2; do
+		[ -d "/sys/class/net/$wdev" ] && ip link set dev "$wdev" txqueuelen 1000 2>/dev/null || :
+	done
+	for udev in usb0 usb1 ncm0 ecm0 rndis0; do
+		[ -d "/sys/class/net/$udev" ] && ip link set dev "$udev" txqueuelen 2000 2>/dev/null || :
+	done
+	# Shrink 5G WAN txqueuelen (1000 -> 256) to prevent weak-signal uplink bufferbloat from stalling TCP ACKs
+	if [ -d /sys/class/net/rmnet_data0 ]; then
+		ip link set dev rmnet_data0 txqueuelen 256 2>/dev/null || :
+		echo 2 > /sys/class/net/rmnet_data0/napi_defer_hard_irqs 2>/dev/null || :
+		echo 20000 > /sys/class/net/rmnet_data0/gro_flush_timeout 2>/dev/null || :
+	fi
+	# Activate IPAv5.5 hardware checksum, GSO, RSC/RSB rx-gro-hw, and Linux 5.15 QUIC UDP GRO forwarding
+	[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl offload >/dev/null 2>&1 || :
+	TC_CMD=""
+	if command -v tc >/dev/null 2>&1; then
+		TC_CMD="tc"
+	elif [ -x /proc/1/root/usr/sbin/tc ]; then
+		TC_CMD="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/tc"
+	fi
+	if [ -n "$TC_CMD" ]; then
+		for qdev in usb0 usb1 ncm0 ecm0 rndis0; do
+			[ -d "/sys/class/net/$qdev" ] && $TC_CMD qdisc replace dev "$qdev" root fq_codel target 5ms interval 50ms 2>/dev/null || :
+		done
+		if [ -d /sys/class/net/rmnet_data0 ]; then
+			if [ -d /sys/class/net/rmnet_data0/queues/tx-1 ]; then
+				if $TC_CMD qdisc show dev rmnet_data0 2>/dev/null | grep -q "pfifo_fast"; then
+					$TC_CMD qdisc del dev rmnet_data0 root 2>/dev/null || :
+					$TC_CMD qdisc add dev rmnet_data0 root mq 2>/dev/null || :
+				fi
+			else
+				$TC_CMD qdisc replace dev rmnet_data0 root fq_codel target 5ms interval 50ms quantum 1514 flows 1024 memory_limit 4Mb ecn 2>/dev/null || \
+					$TC_CMD qdisc replace dev rmnet_data0 root fq_codel target 5ms interval 50ms 2>/dev/null || :
+			fi
+		fi
+		for wdev in wlan0 wlan2; do
+			if [ -d "/sys/class/net/$wdev" ] && $TC_CMD qdisc show dev "$wdev" 2>/dev/null | grep -q "pfifo_fast"; then
+				$TC_CMD qdisc del dev "$wdev" root 2>/dev/null || :
+				$TC_CMD qdisc add dev "$wdev" root mq 2>/dev/null || :
+			fi
+		done
+	fi
+	# Never enable RPS on virtual br-lan (slave ports already run RPS; double-RPS cuts USB NCM speed in half!)
+	for rxq in /sys/class/net/br-lan/queues/rx-*; do
+		[ -d "$rxq" ] || continue
+		echo 0 > "$rxq/rps_cpus" 2>/dev/null || :
+	done
+	for dev in wlan0 wlan2 rmnet_data0 rmnet_ipa0 usb0 usb1 ecm0 rndis0 ncm0; do
+		[ -d "/sys/class/net/$dev/queues" ] || continue
+		rps_mask="e"
+		case "$dev" in
+			rmnet_ipa0) rps_mask="8" ;; # Qualcomm sdxpinn pnd_rps_mask=8 (CPU3 dedicated stage-1 QMAPv5 deaggregation)
+			rmnet_data0) rps_mask="6" ;; # Qualcomm sdxpinn vnd_rps_mask=6 (CPU1+CPU2 dedicated stage-2 L3/L4/NAT/TPROXY)
+			usb0|usb1|ecm0|rndis0|ncm0) rps_mask="d" ;; # CPU0+CPU2+CPU3 while CPU1 is dedicated to irq/149-dwc3
+		esac
+		for rxq in /sys/class/net/$dev/queues/rx-*; do
+			[ -d "$rxq" ] || continue
+			echo "$rps_mask" > "$rxq/rps_cpus" 2>/dev/null || :
+			echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || :
+		done
+		tqi=0
+		for txq in /sys/class/net/$dev/queues/tx-*; do
+			[ -f "$txq/xps_cpus" ] || continue
+			case $((tqi % 4)) in
+				0) xmask=1 ;;
+				1) xmask=2 ;;
+				2) xmask=4 ;;
+				*) xmask=8 ;;
+			esac
+			echo "$xmask" > "$txq/xps_cpus" 2>/dev/null || :
+			tqi=$((tqi + 1))
+		done
+	done
+
+	# 5. Multi-Gigabit Low-Latency TCP TSQ / Socket Buffer & NAPI Backlog Tunables
+	sysctl -qw net.core.rmem_max=16777216 2>/dev/null || :
+	sysctl -qw net.core.wmem_max=16777216 2>/dev/null || :
+	sysctl -qw net.core.rmem_default=524288 2>/dev/null || :
+	sysctl -qw net.core.wmem_default=524288 2>/dev/null || :
+	sysctl -qw net.core.optmem_max=65536 2>/dev/null || :
+	sysctl -qw net.core.netdev_max_backlog=16384 2>/dev/null || :
+	sysctl -qw net.core.netdev_budget=600 2>/dev/null || :
+	sysctl -qw net.core.netdev_budget_usecs=8000 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 16777216" 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_wmem=4096 131072 16777216" 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_limit_output_bytes=262144 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_notsent_lowat=131072 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_mtu_probing=1 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_thin_linear_timeouts=1 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_ecn=2 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_keepalive_time=60 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_keepalive_intvl=15 2>/dev/null || :
+	sysctl -qw net.ipv4.tcp_keepalive_probes=4 2>/dev/null || :
+	sysctl -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || :
+}
+
+case "$MODE" in
+	ini)     sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :; tune_ini_all ;;
+	runtime) tune_runtime ;;
+	*)       tune_ini_all; tune_runtime ;;
+esac
+exit 0

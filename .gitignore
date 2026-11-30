@@ -1,0 +1,15 @@
+# Build & packaging outputs (no prebuilt binaries in repo)
+/bin/
+/build/
+/dist/
+*.o
+*.a
+*.so
+*.elf
+*.ucb
+*.tar.gz
+*.sha256
+.DS_Store
+._*
+__pycache__/
+node_modules/

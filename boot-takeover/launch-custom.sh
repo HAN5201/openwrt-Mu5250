@@ -1,0 +1,453 @@
+#!/bin/sh
+# Launcher + 90s Auto-Fallback Watchdog for ZTE U60 Pro (B31) OpenWrt 25.12.6 Single-Userspace
+set -u
+
+CUSTOM_BASE="/data/openwrt-custom"
+ROOTFS="$CUSTOM_BASE/current"
+STATE_DIR="$CUSTOM_BASE/state"
+MIHOMO_DATA="$CUSTOM_BASE/mihomo-data"
+OPENCLASH_DATA="$CUSTOM_BASE/openclash-data"
+if [ -x "$CUSTOM_BASE/bin/unshare" ]; then
+	UNSHARE_BIN="$CUSTOM_BASE/bin/unshare"
+elif [ -x "$ROOTFS/usr/bin/unshare" ]; then
+	UNSHARE_BIN="$ROOTFS/usr/bin/unshare"
+elif [ -x "/usr/local/lib/openssh-b31/bin/unshare" ]; then
+	UNSHARE_BIN="/usr/local/lib/openssh-b31/bin/unshare"
+else
+	UNSHARE_BIN="unshare"
+fi
+
+klog() {
+	printf '[u60-takeover] %s\n' "$*"
+	printf '[u60-takeover] %s\n' "$*" > /dev/kmsg 2>/dev/null || :
+}
+
+stop_bootsplash() {
+	if [ -f /tmp/.u60-bootsplash.pid ]; then
+		_bspid="$(cat /tmp/.u60-bootsplash.pid 2>/dev/null || :)"
+		if [ -n "$_bspid" ]; then
+			kill -TERM "$_bspid" 2>/dev/null || :
+			sleep 1
+			kill -KILL "$_bspid" 2>/dev/null || :
+		fi
+		rm -f /tmp/.u60-bootsplash.pid
+	fi
+	killall u60-bootsplash 2>/dev/null || :
+}
+
+fallback_to_stock() {
+	reason="$1"
+	klog "CRITICAL: Custom OpenWrt failed ($reason) -> falling back to Stock firmware!"
+	stop_bootsplash
+	rm -f "$STATE_DIR/promote_on_healthy"
+	echo "$reason" > "$STATE_DIR/last_fallback_reason"
+	echo "FALLBACK_TO_STOCK ($reason)" > "$STATE_DIR/last_boot_status"
+	sync
+
+	if [ -f /tmp/.u60-custom-procd.pid ]; then
+		cpid="$(cat /tmp/.u60-custom-procd.pid 2>/dev/null || :)"
+		if [ -n "$cpid" ]; then
+			kill -TERM "$cpid" 2>/dev/null || :
+			sleep 2
+			kill -KILL "$cpid" 2>/dev/null || :
+		fi
+	fi
+
+	# Clean up any reparented custom-rootfs daemons before replaying Stock B31 init scripts
+	for _p in /proc/[0-9]*; do
+		_pid="${_p#/proc/}"
+		[ "$_pid" = "1" ] || [ "$_pid" = "$$" ] && continue
+		if [ "$_p/root" -ef "$ROOTFS" ] 2>/dev/null; then
+			kill -KILL "$_pid" 2>/dev/null || :
+		fi
+	done
+	umount -l /sbin/usb/compositions/usb_switch 2>/dev/null || :
+	umount -l /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ]; then
+		cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+	fi
+
+	rm -f /tmp/.u60-boot-decision
+	export U60_STOCK_FALLBACK=1
+
+	# Restore Thin_UI=1 / MBB IMS EFS config & NAS defaults before replaying Stock B31 so Stock never hits NO_SERVICE or ps_iface assert
+	if [ -x "$ROOTFS/usr/libexec/u60-qmi-diag" ]; then
+		/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$ROOTFS/usr/libexec/u60-qmi-diag" unlock-nr >/dev/null 2>&1 || :
+		/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$ROOTFS/usr/libexec/u60-qmi-diag" unlock-lte >/dev/null 2>&1 || :
+		printf '\002' > /tmp/.u60-lt02.bin
+		/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$ROOTFS/usr/libexec/u60-qmi-diag" efs-put /nv/item_files/modem/nr5g/RRC/lock_type /tmp/.u60-lt02.bin >/dev/null 2>&1 || :
+		rm -f /tmp/.u60-lt02.bin
+		if [ -s "$STATE_DIR/efs-backup/irat_search_timer.orig" ]; then
+			/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$ROOTFS/usr/libexec/u60-qmi-diag" efs-put /nv/item_files/modem/nas/irat_search_timer "$STATE_DIR/efs-backup/irat_search_timer.orig" >/dev/null 2>&1 || :
+		fi
+		/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$ROOTFS/usr/libexec/u60-qmi-diag" set-voice-nv 0 >/dev/null 2>&1 || :
+	fi
+	if [ -x "$ROOTFS/usr/sbin/u60-nas-ctl" ]; then
+		"$ROOTFS/lib/ld-musl-aarch64.so.1" --library-path "$ROOTFS/usr/lib:$ROOTFS/lib" "$ROOTFS/usr/sbin/u60-nas-ctl" reset-all >/dev/null 2>&1 || :
+	fi
+
+	# Always start emergency OpenSSH first if br-lan comes up
+	if [ -f /tmp/.u60-skipped-rcd ]; then
+		while IFS= read -r script; do
+			[ -x "$script" ] || continue
+			"$script" boot >/dev/null 2>&1 || :
+		done < /tmp/.u60-skipped-rcd
+	fi
+	/etc/init.d/codex-openssh start >/dev/null 2>&1 || :
+	klog "Stock B31 fallback replay finished."
+	exit 1
+}
+
+klog "Preparing hardware and kernel modules for OpenWrt 25.12.6 single-userspace"
+
+# 0. Prevent SDX75 MPSS baseband assertions from causing Sahara RAMDUMP hard-freezes:
+#    Enable graceful 3-second remoteproc0 SSR recovery instead of kernel panic.
+echo 0 > /sys/module/qcom_dload_mode/parameters/download_mode 2>/dev/null || :
+echo enabled > /sys/class/remoteproc/remoteproc0/recovery 2>/dev/null || :
+
+# 1. Stop redundant early daemons while KEEPING zte_ubus_bsp_usb so USB Type-C / ecm0 enumerates natively
+ubus call service delete '{"name":"urngd"}' >/dev/null 2>&1 || :
+ubus call service delete '{"name":"qti_ethphy.init"}' >/dev/null 2>&1 || :
+killall urngd 2>/dev/null || :
+
+# 2. Load signed RMNET + Sitronix Touchscreen + WCN7851 BT-power kernel modules
+#    CRITICAL: btpower.ko binds soc:bt_wcn7850 so all 5 WCN7851 RPMh regulators
+#    (smpb2/smpb4/smpb7/ldob15/ldob6) reach state_synced=1 for deep AOSS/CXSD/DDR sleep!
+KREL="$(uname -r 2>/dev/null || echo 5.15-perf)"
+insmod_ko() {
+	_ko="$1"
+	for _cand in "/lib/modules/$_ko" "/lib/modules/bt/$_ko" "/lib/modules/5.15-perf/$_ko" "/lib/modules/$KREL/$_ko" "/lib/modules/5.15-perf/extra/$_ko" "/lib/modules/$KREL/extra/$_ko"; do
+		if [ -f "$_cand" ]; then
+			insmod "$_cand" 2>/dev/null || :
+			return 0
+		fi
+	done
+}
+insmod_ko rmnet_core.ko
+insmod_ko rmnet_eth.ko
+insmod_ko rmnet_sch.ko
+insmod_ko sitronix-ts.ko
+insmod_ko btpower.ko
+[ -w /sys/power/wake_unlock ] && echo "dummy_vote_for_reboot" > /sys/power/wake_unlock 2>/dev/null || :
+
+mac_2g="$(uci -q get wireless.main_2g.macaddr 2>/dev/null | tr 'A-F' 'a-f' || :)"
+mac_5g="$(uci -q get wireless.main_5g.macaddr 2>/dev/null | tr 'A-F' 'a-f' || :)"
+[ -n "$mac_2g" ] || mac_2g="02:52:50:00:01:fe"
+[ -n "$mac_5g" ] || mac_5g="02:52:50:00:02:fe"
+_m1="${mac_2g%%:*}"; _rest="${mac_2g#*:}"
+_m2="${_rest%%:*}";  _rest="${_rest#*:}"
+_m3="${_rest%%:*}";  _rest="${_rest#*:}"
+_m4="${_rest%%:*}";  _rest="${_rest#*:}"
+_m5="${_rest%%:*}"
+_usb_b5="$(printf '%02x' $(( (0x${_m5:-01} + 1) & 0xff )) 2>/dev/null || echo 02)"
+_usb_hb5="$(printf '%02x' $(( (0x${_m5:-01} + 2) & 0xff )) 2>/dev/null || echo 03)"
+_usb_pfx="${_m1:-02}:${_m2:-52}:${_m3:-50}:${_m4:-00}:${_usb_b5}"
+_usb_hpfx="${_m1:-02}:${_m2:-52}:${_m3:-50}:${_m4:-00}:${_usb_hb5}"
+_usb_ser="$(cat /sys/kernel/config/usb_gadget/g1/strings/0x409/serialnumber 2>/dev/null || :)"
+case "$_usb_ser" in ""|0123456789ABCDEF) _usb_ser="$(cat /logfs/debug.serial 2>/dev/null || :)" ;; esac
+[ -n "$_usb_ser" ] || _usb_ser="MU5250ZTED0000000"
+cat > /tmp/.u60-usb-ids <<EOF
+USB_DEV_PFX='${_usb_pfx}'
+USB_HOST_PFX='${_usb_hpfx}'
+USB_SERIAL='${_usb_ser}'
+EOF
+
+# Bind-mount software-path USB gadget switcher (ecm.ecm / rndis.rndis instead of ipacm-dependent gsi.ecm)
+if [ -x "$ROOTFS/usr/libexec/u60-usb-switch.sh" ] && [ -f /sbin/usb/compositions/usb_switch ]; then
+	umount /sbin/usb/compositions/usb_switch 2>/dev/null || :
+	mount --bind "$ROOTFS/usr/libexec/u60-usb-switch.sh" /sbin/usb/compositions/usb_switch 2>/dev/null || :
+fi
+
+# Wait up to 10s for zte_ubus_bsp_usb + [zte_usb_switch] to enumerate USB Ethernet if cable is attached
+for _u in $(seq 1 10); do
+	([ -d /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ] || [ -d /sys/class/net/ecm0 ] || [ -d /sys/class/net/rndis0 ]) && break
+	sleep 1
+done
+
+# Upgrade early-boot gsi.ecm/gsi.rndis/ecm.ecm (if bound before bind-mount) or unbound UDC to high-speed CDC-NCM path
+_f1_tgt="$(readlink /sys/kernel/config/usb_gadget/g1/configs/c.1/f1 2>/dev/null || :)"
+if [ ! -d /sys/class/net/rndis0 ]; then
+	case "$_f1_tgt" in
+		*gsi.ecm*|*gsi.rndis*|*ecm.ecm*|"")
+			if [ "$_f1_tgt" = "" ] || [ ! -f "$STATE_DIR/usb_force_ecm" ]; then
+				udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1 || :)"
+				if [ -n "$udcname" ] && [ -x /sbin/usb/compositions/usb_switch ]; then
+					klog "Configuring high-speed CDC-NCM USB Gadget composition 0x19d2:0x1405 (ncm.0)"
+					from_adb="y" /sbin/usb/compositions/usb_switch 0x19d2 0x1405 ncm,mass_storage "$_usb_ser" >/dev/null 2>&1 || :
+					for _u in 1 2 3 4 5; do
+						([ -d /sys/class/net/usb0 ] || [ -d /sys/class/net/usb1 ]) && break
+						sleep 1
+					done
+				fi
+			fi
+			;;
+	esac
+fi
+for _uif in usb0 usb1 ecm0 rndis0 ncm0; do
+	if [ -d "/sys/class/net/$_uif" ]; then
+		case "$_uif" in
+			usb0|usb1)
+				case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
+				;;
+		esac
+		case "$_uif" in
+			usb0|ecm0) _umac="${_usb_pfx}:fe" ;;
+			rndis0)    _umac="${_usb_pfx}:fd" ;;
+			*)         _umac="${_usb_pfx}:fc" ;;
+		esac
+		ip link set dev "$_uif" down 2>/dev/null || :
+		ip link set dev "$_uif" address "$_umac" 2>/dev/null || :
+		ip link set dev "$_uif" up 2>/dev/null || :
+	fi
+done
+
+# 3. Tune WCN7851 Wi-Fi 7 INI (6GHz 320MHz + TSOEnable=1 + gIPAConfig=0) in RAM via bind-mount BEFORE loading wlan.ko
+#    CRITICAL: Keep Stock's persistent /etc/misc/wifi/WCNSS_qcom_cfg.ini at factory gIPAConfig=0x46d so booting
+#    Stock ZTE OS (which uses ipacm HW offload) never crashes in ps_iface.c:5629 when registering to 5G!
+echo "1|加载 WIFI 驱动" > /tmp/.u60-boot-stage 2>/dev/null || :
+umount -l /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+if [ ! -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
+	mkdir -p /tmp/.u60-ro-root
+	if mount --bind / /tmp/.u60-ro-root 2>/dev/null; then
+		[ -s /tmp/.u60-ro-root/etc/misc/wifi/WCNSS_qcom_cfg.ini ] && \
+			cp -f /tmp/.u60-ro-root/etc/misc/wifi/WCNSS_qcom_cfg.ini "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" 2>/dev/null || :
+		umount /tmp/.u60-ro-root 2>/dev/null || :
+	fi
+	rmdir /tmp/.u60-ro-root 2>/dev/null || :
+fi
+if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ]; then
+	if grep -q '^gIPAConfig=0$' /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null; then
+		cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+		chmod 0644 /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+	fi
+	[ -s "$STATE_DIR/WCNSS_qcom_cfg.ini" ] || cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+elif [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ] && [ ! -s "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
+	cp -f /etc/misc/wifi/WCNSS_qcom_cfg.ini "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+fi
+if [ -x "$ROOTFS/usr/libexec/u60-perf-tune.sh" ]; then
+	"$ROOTFS/usr/libexec/u60-perf-tune.sh" ini 2>/dev/null || :
+elif [ -f "$STATE_DIR/WCNSS_qcom_cfg.ini" ]; then
+	sed -i -e 's/^oem_6g_support_disable=.*/oem_6g_support_disable=0/' \
+	       -e 's/^BandCapability=.*/BandCapability=7/' \
+	       -e 's/^gIPAConfig=.*/gIPAConfig=0/' \
+	       -e 's/^TSOEnable=.*/TSOEnable=1/' \
+	       -e 's/^dp_tx_desc=.*/dp_tx_desc=2048/' \
+	       -e 's/^dp_tx_ext_desc=.*/dp_tx_ext_desc=2048/' \
+	       -e 's/^dp_tx_compl_ring_size=.*/dp_tx_compl_ring_size=2048/' "$STATE_DIR/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+fi
+if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini" ] && [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ]; then
+	mount --bind "$STATE_DIR/WCNSS_qcom_cfg.ini" /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+fi
+
+# Bring up Qualcomm CNSS + wlan.ko and create wlan2 AP vdev
+attempt=0
+while [ ! -d /sys/module/cnss2 ] && [ "$attempt" -lt 20 ]; do
+	attempt=$((attempt + 1))
+	sleep 1
+done
+
+if [ -e /sys/devices/platform/soc/b0000000.qcom,cnss-qca-converged/recovery ]; then
+	echo 3 > /sys/devices/platform/soc/b0000000.qcom,cnss-qca-converged/recovery 2>/dev/null || :
+fi
+
+if [ ! -d /sys/module/wlan ]; then
+	_wlan_ko="/lib/modules/5.15-perf/extra/wlan.ko"
+	[ -f "$_wlan_ko" ] || _wlan_ko="/lib/modules/$KREL/extra/wlan.ko"
+	[ -f "$_wlan_ko" ] || _wlan_ko="$(find /lib/modules -name wlan.ko 2>/dev/null | head -n 1 || :)"
+	klog "Loading signed vendor Wi-Fi 7 driver $_wlan_ko"
+	[ -n "$_wlan_ko" ] && insmod "$_wlan_ko" || klog "Warning: insmod wlan.ko returned $?"
+fi
+
+attempt=0
+while [ ! -d /sys/class/net/wlan0 ] && [ "$attempt" -lt 25 ]; do
+	attempt=$((attempt + 1))
+	sleep 1
+done
+
+if [ -d /sys/class/net/wlan0 ]; then
+	ip link set dev wlan0 down 2>/dev/null || :
+	ip link set dev wlan0 address "$mac_2g" 2>/dev/null || :
+	if [ ! -d /sys/class/net/wlan2 ]; then
+		iw dev wlan0 interface add wlan2 type __ap 2>/dev/null || :
+	fi
+	if [ -d /sys/class/net/wlan2 ]; then
+		ip link set dev wlan2 down 2>/dev/null || :
+		ip link set dev wlan2 address "$mac_5g" 2>/dev/null || :
+	fi
+fi
+[ -x "$ROOTFS/usr/libexec/u60-perf-tune.sh" ] && "$ROOTFS/usr/libexec/u60-perf-tune.sh" runtime 2>/dev/null || :
+
+# Disable raw IPv6 link-local/RS on physical QMAPv5 parent rmnet_ipa0 before OpenWrt starts
+# so un-muxed IPv6 headers never corrupt IPAv5.5 uplink QMAPv5 packet-length framing!
+[ -f /proc/sys/net/ipv6/conf/rmnet_ipa0/disable_ipv6 ] && echo 1 > /proc/sys/net/ipv6/conf/rmnet_ipa0/disable_ipv6 2>/dev/null || :
+
+# Sync factory br-lan MAC into custom network UCI and mark rmnet_ipa0/rmnet_data0 external=1
+# so OpenWrt netifd NEVER calls __ipa_wwan_close on rmnet_ipa0 after IPA pipe setup!
+if [ -f "$ROOTFS/etc/config/network" ]; then
+	awk -v mac="$mac_2g" '
+		/^config / { in_br = 0 }
+		/^[[:space:]]*option name '\''br-lan'\''/ { in_br = 1 }
+		in_br && /^[[:space:]]*option macaddr / { sub(/option macaddr '\''[^'\'']*'\''/, "option macaddr \x27" mac "\x27") }
+		{ print }
+	' "$ROOTFS/etc/config/network" > "$ROOTFS/etc/config/network.tmp" 2>/dev/null && \
+		mv "$ROOTFS/etc/config/network.tmp" "$ROOTFS/etc/config/network" 2>/dev/null || rm -f "$ROOTFS/etc/config/network.tmp"
+	if ! grep -q "option name 'rmnet_ipa0'" "$ROOTFS/etc/config/network" 2>/dev/null; then
+		cat >> "$ROOTFS/etc/config/network" <<'EOF'
+
+config device 'ipa_dev'
+	option name 'rmnet_ipa0'
+	option external '1'
+EOF
+	fi
+	if ! grep -q "config device 'wan_dev'" "$ROOTFS/etc/config/network" 2>/dev/null; then
+		cat >> "$ROOTFS/etc/config/network" <<'EOF'
+
+config device 'wan_dev'
+	option name 'rmnet_data0'
+	option external '1'
+EOF
+	fi
+fi
+
+# Ensure Dropbear preserves the exact same ED25519 SSH host key as Stock OpenSSH :22
+if [ -f "$STATE_DIR/dropbear_ed25519_host_key" ]; then
+	mkdir -p "$ROOTFS/etc/dropbear"
+	cp -pf "$STATE_DIR/dropbear_ed25519_host_key" "$ROOTFS/etc/dropbear/dropbear_ed25519_host_key"
+	chmod 600 "$ROOTFS/etc/dropbear/dropbear_ed25519_host_key"
+fi
+
+# Seed persistent OpenClash data directory (/data/openwrt-custom/openclash-data) and auto-migrate mihomo-data
+mkdir -p "$OPENCLASH_DATA/config" "$OPENCLASH_DATA/core" "$OPENCLASH_DATA/rule_provider" "$OPENCLASH_DATA/rules" "$OPENCLASH_DATA/proxy_provider" "$OPENCLASH_DATA/history"
+if [ -d "$ROOTFS/etc/openclash" ]; then
+	cp -rn "$ROOTFS/etc/openclash/." "$OPENCLASH_DATA/" 2>/dev/null || :
+	for _oc_sh in openclash_custom_firewall_rules.sh openclash_custom_overwrite.sh; do
+		if [ -f "$ROOTFS/etc/openclash/custom/$_oc_sh" ] && \
+		   ! cmp -s "$ROOTFS/etc/openclash/custom/$_oc_sh" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null; then
+			mkdir -p "$OPENCLASH_DATA/custom"
+			cp -pf "$ROOTFS/etc/openclash/custom/$_oc_sh" "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
+			chmod 0755 "$OPENCLASH_DATA/custom/$_oc_sh" 2>/dev/null || :
+		fi
+	done
+	if [ -x "$ROOTFS/usr/bin/mihomo" ]; then
+		if [ ! -e "$OPENCLASH_DATA/core/clash_meta" ] || cmp -s "$ROOTFS/usr/bin/mihomo" "$OPENCLASH_DATA/core/clash_meta" 2>/dev/null; then
+			rm -f "$OPENCLASH_DATA/core/clash_meta" 2>/dev/null || :
+			ln -sf /usr/bin/mihomo "$OPENCLASH_DATA/core/clash_meta" 2>/dev/null || :
+		fi
+		ln -sf /etc/openclash/core/clash_meta "$OPENCLASH_DATA/clash" 2>/dev/null || :
+	elif [ -f "$ROOTFS/etc/openclash/core/clash_meta" ] && [ ! -e "$OPENCLASH_DATA/core/clash_meta" ]; then
+		cp -pf "$ROOTFS/etc/openclash/core/clash_meta" "$OPENCLASH_DATA/core/clash_meta" 2>/dev/null || :
+		chmod 0755 "$OPENCLASH_DATA/core/clash_meta" 2>/dev/null || :
+		ln -sf /etc/openclash/core/clash_meta "$OPENCLASH_DATA/clash" 2>/dev/null || :
+	fi
+fi
+if [ ! -s "$OPENCLASH_DATA/config/u60.yaml" ] && [ -s "$MIHOMO_DATA/config.yaml" ]; then
+	klog "Migrating existing Mihomo subscription & rules into OpenClash persistent storage"
+	sed -e 's/\t/  /g' -e '/^authentication:[[:space:]]*\[""\][[:space:]]*$/d' "$MIHOMO_DATA/config.yaml" > "$OPENCLASH_DATA/config/u60.yaml"
+	cp -pf "$MIHOMO_DATA/rules/"*.mrs "$OPENCLASH_DATA/rule_provider/" 2>/dev/null || :
+	cp -pf "$MIHOMO_DATA/rules/"*.mrs "$OPENCLASH_DATA/rules/" 2>/dev/null || :
+	[ -s "$MIHOMO_DATA/GeoSite.dat" ] && cp -pf "$MIHOMO_DATA/GeoSite.dat" "$OPENCLASH_DATA/GeoSite.dat" 2>/dev/null || :
+	[ -s "$MIHOMO_DATA/geoip.metadb" ] && cp -pf "$MIHOMO_DATA/geoip.metadb" "$OPENCLASH_DATA/geoip.metadb" 2>/dev/null || :
+fi
+
+mkdir -p "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc/mihomo" "$ROOTFS/etc/openclash" "$ROOTFS/data/openwrt-custom" "$MIHOMO_DATA"
+
+# 4. Launch OpenWrt 25.12.6 subreaper procd inside private mount namespace
+echo "2|启动服务" > /tmp/.u60-boot-stage 2>/dev/null || :
+if [ -f "$STATE_DIR/procd-console.log" ] && [ "$(wc -c < "$STATE_DIR/procd-console.log" 2>/dev/null || echo 0)" -gt 524288 ]; then
+	mv -f "$STATE_DIR/procd-console.log" "$STATE_DIR/procd-console.log.prev" 2>/dev/null || :
+fi
+klog "Starting OpenWrt 25.12.6 procd from $ROOTFS"
+"$UNSHARE_BIN" --mount --propagation private -- /bin/sh -c '
+	set -eu
+	R="'"$ROOTFS"'"
+	mount -t tmpfs -o mode=1777,nosuid,nodev,noatime,size=256M tmpfs "$R/tmp"
+	mkdir -p "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state"
+	[ -f /tmp/.u60-usb-ids ] && cp -pf /tmp/.u60-usb-ids "$R/tmp/.u60-usb-ids" 2>/dev/null || :
+	mount --bind /proc "$R/proc"
+	mount --rbind /sys "$R/sys"
+	mount --rbind /dev "$R/dev"
+	mount --bind "'"$MIHOMO_DATA"'" "$R/etc/mihomo"
+	mount --bind "'"$OPENCLASH_DATA"'" "$R/etc/openclash"
+	mount --bind "'"$CUSTOM_BASE"'" "$R/data/openwrt-custom"
+	echo "$$" > /tmp/.u60-custom-procd.pid
+	exec env -i \
+		PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+		HOME=/root \
+		TERM=xterm-256color \
+		container=u60 \
+		PROCD_SUBREAPER=1 \
+		chroot "$R" /sbin/procd
+' >> "$STATE_DIR/procd-console.log" 2>&1 < /dev/null &
+RUNNER_PID=$!
+
+# 5. 90-second Health Watchdog (verifies container procd + br-lan IPv4 + SSH :22 + LuCI :80)
+_expect_lan_ip="$(awk '
+	/^config / { in_lan = 0 }
+	/^config interface '\''lan'\''/ || /^config interface "lan"/ || /^config interface lan$/ { in_lan = 1; next }
+	in_lan && /^[[:space:]]*option ipaddr / {
+		gsub(/^[[:space:]]*option ipaddr[[:space:]]+/, "")
+		gsub(/['\''"]/, "")
+		gsub(/[[:space:]].*$/, "")
+		print
+		exit
+	}
+' "$ROOTFS/etc/config/network" 2>/dev/null || :)"
+[ -n "$_expect_lan_ip" ] || _expect_lan_ip="192.168.0.1"
+healthy=0
+for _sec in $(seq 1 45); do
+	sleep 2
+	if ! kill -0 "$RUNNER_PID" 2>/dev/null; then
+		fallback_to_stock "custom_procd_exited_early"
+	fi
+	has_lan=0
+	if ip -4 -o addr show dev br-lan scope global 2>/dev/null | grep -qF "inet ${_expect_lan_ip}/" || \
+	   ip -4 -o addr show dev br-lan scope global 2>/dev/null | grep -q 'inet [0-9]'; then
+		has_lan=1
+	fi
+	has_ssh=0
+	awk '$4 == "0A" && $2 ~ /:0016$/ { found=1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && has_ssh=1
+	has_http=0
+	awk '$4 == "0A" && $2 ~ /:0050$/ { found=1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && has_http=1
+
+	if [ "$has_lan" = "1" ] && [ "$has_ssh" = "1" ] && [ "$has_http" = "1" ]; then
+		healthy=1
+		break
+	fi
+done
+
+if [ "$healthy" != "1" ]; then
+	fallback_to_stock "health_watchdog_timeout_90s_lan${has_lan}_ssh${has_ssh}_http${has_http}"
+fi
+
+# Ensure USB Ethernet interfaces are enslaved to br-lan if plugged in
+for _uif in usb0 usb1 ecm0 rndis0 ncm0; do
+	if [ -d "/sys/class/net/$_uif" ]; then
+		case "$_uif" in
+			usb0|usb1)
+				case "$(readlink "/sys/class/net/$_uif" 2>/dev/null || :)" in *xhci*) continue ;; esac
+				;;
+		esac
+		ip link set dev "$_uif" master br-lan 2>/dev/null || :
+		ip link set dev "$_uif" up 2>/dev/null || :
+	fi
+done
+
+# Confirm A/B boot slot healthy in GPT attributes (replaces skipped S97ab-updater.init)
+if [ -x /sbin/abctl ]; then
+	_bslot="$(/sbin/abctl --boot_slot 2>/dev/null || :)"
+	if [ "$_bslot" = "_a" ] || [ "$_bslot" = "_b" ]; then
+		/sbin/abctl --set_success >/dev/null 2>&1 || :
+	fi
+fi
+
+if [ -f "$STATE_DIR/promote_on_healthy" ]; then
+	rm -f "$STATE_DIR/promote_on_healthy"
+	echo "persistent" > "$STATE_DIR/boot_mode"
+	klog "First-boot trial verified healthy -> auto-promoted boot_mode to persistent"
+fi
+echo "0" > "$STATE_DIR/boot_fail_count"
+echo "HEALTHY $(date -Iseconds 2>/dev/null || date)" > "$STATE_DIR/last_boot_status"
+echo "none" > "$STATE_DIR/last_fallback_reason"
+sync
+klog "U60_CUSTOM_OPENWRT_BOOT_HEALTHY (br-lan 192.168.0.1 + SSH :22 + LuCI :80 UP)"
+exit 0

@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+
+START=92
+STOP=14
+USE_PROCD=1
+
+LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
+LIBPATH="/proc/1/root/usr/lib:/proc/1/root/lib"
+
+start_service() {
+	/usr/libexec/u60-voice-env.sh ensure-cert >/dev/null 2>&1 || :
+	local tz_val
+	tz_val="$(cat /etc/TZ 2>/dev/null || echo CST-8)"
+	[ -n "$tz_val" ] || tz_val="CST-8"
+
+	procd_open_instance u60_voiced
+	procd_set_param env TZ="$tz_val"
+	procd_set_param command "$LOADER" --library-path "$LIBPATH" /usr/libexec/u60-voiced
+	procd_set_param respawn 3600 3 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	/usr/libexec/u60-voice-env.sh stop-hal --no-nv >/dev/null 2>&1 || :
+}

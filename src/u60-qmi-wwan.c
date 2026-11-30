@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * u60-qmi-wwan: Lightweight QRTR QMI Dual-Stack 5G Session Manager for ZTE U60 Pro (SDXPINN)
+ *
+ * Uses upstream libqmi-glib + libqrtr-glib in a single process so QmiEndpointQrtr sockets
+ * and WDS Client IDs remain open for the lifetime of the cellular session without requiring
+ * ModemManager/D-Bus or proprietary Qualcomm QCMAP/netmgrd/dsi_netctrl daemons.
+ */
+
+#include <arpa/inet.h>
+#include <glib-unix.h>
+#include <glib.h>
+#include <libqmi-glib.h>
+#include <libqrtr-glib.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    GMainLoop *loop;
+    QrtrBus *bus;
+    QrtrNode *node;
+    QmiDevice *dev;
+
+    QmiClientDpm *dpm;
+    QmiClientWda *wda;
+
+    QmiClientWds *wds4;
+    guint32 pdh4;
+    gulong ind4_id;
+
+    QmiClientWds *wds6;
+    guint32 pdh6;
+    gulong ind6_id;
+
+    /* Configuration */
+    guint32 node_id;
+    guint32 ep_iface;
+    guint8 mux_id;
+    guint8 profile_3gpp;
+    const gchar *apn;
+    const gchar *state_file;
+    gboolean cold_init;
+    guint32 rx_pipe;
+    guint32 tx_pipe;
+    guint32 ip_family; /* 46 = dual-stack (default), 4 = IPv4-only, 6 = IPv6-only */
+
+    /* Output state */
+    gchar ip4_addr[INET_ADDRSTRLEN];
+    gchar ip4_mask[INET_ADDRSTRLEN];
+    guint32 ip4_prefix;
+    gchar ip4_gw[INET_ADDRSTRLEN];
+    gchar ip4_dns1[INET_ADDRSTRLEN];
+    gchar ip4_dns2[INET_ADDRSTRLEN];
+    guint32 ip4_mtu;
+
+    gchar ip6_addr[INET6_ADDRSTRLEN];
+    guint8 ip6_prefix;
+    gchar ip6_gw[INET6_ADDRSTRLEN];
+    gchar ip6_dns1[INET6_ADDRSTRLEN];
+    gchar ip6_dns2[INET6_ADDRSTRLEN];
+    guint32 ip6_mtu;
+    gchar live_apn[96];
+
+    gboolean shutting_down;
+    int exit_code;
+} AppCtx;
+
+static void start_teardown(AppCtx *ctx, int code);
+
+static guint32 netmask_to_prefix(guint32 host_order_mask)
+{
+    guint32 c = 0;
+    for (int bit = 31; bit >= 0; bit--) {
+        if (host_order_mask & (1U << bit))
+            c++;
+        else
+            break;
+    }
+    return c;
+}
+
+static void u32_to_ipv4_str(guint32 val, gchar out[INET_ADDRSTRLEN])
+{
+    struct in_addr in;
+    in.s_addr = GUINT32_TO_BE(val);
+    memset(out, 0, INET_ADDRSTRLEN);
+    inet_ntop(AF_INET, &in, out, INET_ADDRSTRLEN);
+}
+
+static void garray_to_ipv6_str(GArray *arr, gchar out[INET6_ADDRSTRLEN])
+{
+    struct in6_addr in6;
+    memset(&in6, 0, sizeof(in6));
+    memset(out, 0, INET6_ADDRSTRLEN);
+    if (!arr || arr->len < 8)
+        return;
+    for (guint i = 0; i < 8; i++)
+        in6.s6_addr16[i] = GUINT16_TO_BE(g_array_index(arr, guint16, i));
+    inet_ntop(AF_INET6, &in6, out, INET6_ADDRSTRLEN);
+}
+
+static void on_packet_service_status(QmiClientWds *client,
+                                     QmiIndicationWdsPacketServiceStatusOutput *output,
+                                     AppCtx *ctx)
+{
+    (void)client;
+    QmiWdsConnectionStatus status;
+    gboolean reconf = FALSE;
+    if (ctx->shutting_down)
+        return;
+    if (qmi_indication_wds_packet_service_status_output_get_connection_status(
+            output, &status, &reconf, NULL)) {
+        if (status == QMI_WDS_CONNECTION_STATUS_DISCONNECTED) {
+            g_printerr("u60-qmi-wwan: modem reported session disconnected, exiting for reconnect\n");
+            start_teardown(ctx, 2);
+        }
+    }
+}
+
+static void write_state_and_hold(AppCtx *ctx)
+{
+    GString *s = g_string_new("");
+    g_string_append_printf(s, "MUX_ID=%u\n", ctx->mux_id);
+    g_string_append_printf(s, "EP_IFACE=%u\n", ctx->ep_iface);
+    g_string_append_printf(s, "PDH4=%u\n", ctx->pdh4);
+    g_string_append_printf(s, "IPV4_ADDR=%s\n", ctx->ip4_addr);
+    g_string_append_printf(s, "IPV4_MASK=%s\n", ctx->ip4_mask);
+    g_string_append_printf(s, "IPV4_PREFIX=%u\n", ctx->ip4_prefix);
+    g_string_append_printf(s, "IPV4_GW=%s\n", ctx->ip4_gw);
+    g_string_append_printf(s, "IPV4_DNS1=%s\n", ctx->ip4_dns1);
+    g_string_append_printf(s, "IPV4_DNS2=%s\n", ctx->ip4_dns2);
+    g_string_append_printf(s, "IPV4_MTU=%u\n", ctx->ip4_mtu ? ctx->ip4_mtu : 1500);
+    g_string_append_printf(s, "PDH6=%u\n", ctx->pdh6);
+    g_string_append_printf(s, "IPV6_ADDR=%s\n", ctx->ip6_addr);
+    g_string_append_printf(s, "IPV6_PREFIX=%u\n", ctx->ip6_prefix);
+    g_string_append_printf(s, "IPV6_GW=%s\n", ctx->ip6_gw);
+    g_string_append_printf(s, "IPV6_DNS1=%s\n", ctx->ip6_dns1);
+    g_string_append_printf(s, "IPV6_DNS2=%s\n", ctx->ip6_dns2);
+    g_string_append_printf(s, "IPV6_MTU=%u\n", ctx->ip6_mtu ? ctx->ip6_mtu : 1500);
+    g_string_append_printf(s, "APN=%s\n", ctx->live_apn);
+    g_string_append(s, "READY=1\n");
+
+    if (ctx->state_file) {
+        gchar *tmp = g_strdup_printf("%s.tmp", ctx->state_file);
+        GError *err = NULL;
+        if (!g_file_set_contents(tmp, s->str, (gssize)s->len, &err)) {
+            g_printerr("u60-qmi-wwan: failed writing state file %s: %s\n", tmp, err->message);
+            g_error_free(err);
+            g_free(tmp);
+            g_string_free(s, TRUE);
+            start_teardown(ctx, 1);
+            return;
+        }
+        rename(tmp, ctx->state_file);
+        g_free(tmp);
+    }
+
+    fwrite(s->str, 1, s->len, stdout);
+    fflush(stdout);
+    g_string_free(s, TRUE);
+
+    ctx->ind4_id = g_signal_connect(ctx->wds4, "packet-service-status",
+                                    G_CALLBACK(on_packet_service_status), ctx);
+    if (ctx->wds6) {
+        ctx->ind6_id = g_signal_connect(ctx->wds6, "packet-service-status",
+                                        G_CALLBACK(on_packet_service_status), ctx);
+    }
+}
+
+/* ---- IPv6 WDS flow ---- */
+
+static void finalize_or_fail(AppCtx *ctx)
+{
+    if (ctx->ip4_addr[0] == '\0' && ctx->ip6_addr[0] == '\0') {
+        g_printerr("u60-qmi-wwan: neither IPv4 nor IPv6 PDU session established; exiting\n");
+        start_teardown(ctx, 1);
+        return;
+    }
+    write_state_and_hold(ctx);
+}
+
+static void on_v6_settings_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsGetCurrentSettingsOutput *out =
+        qmi_client_wds_get_current_settings_finish(client, res, &err);
+    if (!out || !qmi_message_wds_get_current_settings_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv6 get_current_settings failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_get_current_settings_output_unref(out);
+        finalize_or_fail(ctx);
+        return;
+    }
+
+    GArray *arr = NULL;
+    guint8 pfx = 64;
+    if (qmi_message_wds_get_current_settings_output_get_ipv6_address(out, &arr, &pfx, NULL)) {
+        garray_to_ipv6_str(arr, ctx->ip6_addr);
+        ctx->ip6_prefix = pfx;
+    }
+    if (qmi_message_wds_get_current_settings_output_get_ipv6_gateway_address(out, &arr, &pfx, NULL))
+        garray_to_ipv6_str(arr, ctx->ip6_gw);
+    if (qmi_message_wds_get_current_settings_output_get_ipv6_primary_dns_address(out, &arr, NULL))
+        garray_to_ipv6_str(arr, ctx->ip6_dns1);
+    if (qmi_message_wds_get_current_settings_output_get_ipv6_secondary_dns_address(out, &arr, NULL))
+        garray_to_ipv6_str(arr, ctx->ip6_dns2);
+    qmi_message_wds_get_current_settings_output_get_mtu(out, &ctx->ip6_mtu, NULL);
+    if (!ctx->live_apn[0]) {
+        const gchar *apn_str = NULL;
+        if (qmi_message_wds_get_current_settings_output_get_apn_name(out, &apn_str, NULL) && apn_str && apn_str[0])
+            g_strlcpy(ctx->live_apn, apn_str, sizeof(ctx->live_apn));
+    }
+
+    qmi_message_wds_get_current_settings_output_unref(out);
+    finalize_or_fail(ctx);
+}
+
+static void on_v6_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsStartNetworkOutput *out =
+        qmi_client_wds_start_network_finish(client, res, &err);
+    if (!out || !qmi_message_wds_start_network_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv6 start_network failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_start_network_output_unref(out);
+        /* Continue with IPv4-only if IPv4 succeeded, otherwise fail */
+        finalize_or_fail(ctx);
+        return;
+    }
+
+    qmi_message_wds_start_network_output_get_packet_data_handle(out, &ctx->pdh6, NULL);
+    qmi_message_wds_start_network_output_unref(out);
+
+    QmiMessageWdsGetCurrentSettingsInput *in = qmi_message_wds_get_current_settings_input_new();
+    qmi_message_wds_get_current_settings_input_set_requested_settings(
+        in,
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_APN_NAME |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_FAMILY |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_ADDRESS |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_GATEWAY_INFO |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_DNS_ADDRESS |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_MTU,
+        NULL);
+    qmi_client_wds_get_current_settings(client, in, 15, NULL,
+                                        (GAsyncReadyCallback)on_v6_settings_ready, ctx);
+    qmi_message_wds_get_current_settings_input_unref(in);
+}
+
+static void on_v6_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsSetIpFamilyOutput *out =
+        qmi_client_wds_set_ip_family_finish(client, res, &err);
+    if (!out || !qmi_message_wds_set_ip_family_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv6 set_ip_family failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_set_ip_family_output_unref(out);
+        finalize_or_fail(ctx);
+        return;
+    }
+    qmi_message_wds_set_ip_family_output_unref(out);
+
+    QmiMessageWdsStartNetworkInput *in = qmi_message_wds_start_network_input_new();
+    if (ctx->profile_3gpp > 0)
+        qmi_message_wds_start_network_input_set_profile_index_3gpp(in, ctx->profile_3gpp, NULL);
+    if (ctx->apn && ctx->apn[0])
+        qmi_message_wds_start_network_input_set_apn(in, ctx->apn, NULL);
+    qmi_message_wds_start_network_input_set_ip_family_preference(in, QMI_WDS_IP_FAMILY_IPV6, NULL);
+
+    qmi_client_wds_start_network(client, in, 45, NULL,
+                                 (GAsyncReadyCallback)on_v6_start_ready, ctx);
+    qmi_message_wds_start_network_input_unref(in);
+}
+
+static void on_v6_bind_mux_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsBindMuxDataPortOutput *out =
+        qmi_client_wds_bind_mux_data_port_finish(client, res, &err);
+    if (!out || !qmi_message_wds_bind_mux_data_port_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv6 bind_mux_data_port failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_bind_mux_data_port_output_unref(out);
+        finalize_or_fail(ctx);
+        return;
+    }
+    qmi_message_wds_bind_mux_data_port_output_unref(out);
+
+    QmiMessageWdsSetIpFamilyInput *in = qmi_message_wds_set_ip_family_input_new();
+    qmi_message_wds_set_ip_family_input_set_preference(in, QMI_WDS_IP_FAMILY_IPV6, NULL);
+    qmi_client_wds_set_ip_family(client, in, 10, NULL,
+                                 (GAsyncReadyCallback)on_v6_ip_family_ready, ctx);
+    qmi_message_wds_set_ip_family_input_unref(in);
+}
+
+static void on_wds6_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiClient *client = qmi_device_allocate_client_finish(dev, res, &err);
+    if (!client) {
+        g_printerr("u60-qmi-wwan: allocate WDS6 client failed: %s\n", err->message);
+        g_error_free(err);
+        finalize_or_fail(ctx);
+        return;
+    }
+    ctx->wds6 = QMI_CLIENT_WDS(client);
+
+    QmiMessageWdsBindMuxDataPortInput *in = qmi_message_wds_bind_mux_data_port_input_new();
+    qmi_message_wds_bind_mux_data_port_input_set_endpoint_info(
+        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_mux_id(in, ctx->mux_id, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_client_type(
+        in, QMI_WDS_CLIENT_TYPE_TETHERED, NULL);
+
+    qmi_client_wds_bind_mux_data_port(ctx->wds6, in, 10, NULL,
+                                      (GAsyncReadyCallback)on_v6_bind_mux_ready, ctx);
+    qmi_message_wds_bind_mux_data_port_input_unref(in);
+}
+
+/* ---- IPv4 WDS flow ---- */
+
+static void on_v4_settings_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsGetCurrentSettingsOutput *out =
+        qmi_client_wds_get_current_settings_finish(client, res, &err);
+    if (!out || !qmi_message_wds_get_current_settings_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv4 get_current_settings failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_get_current_settings_output_unref(out);
+        if (ctx->ip_family == 4) {
+            finalize_or_fail(ctx);
+        } else {
+            qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDS, QMI_CID_NONE, 10, NULL,
+                                       (GAsyncReadyCallback)on_wds6_allocated, ctx);
+        }
+        return;
+    }
+
+    guint32 val = 0;
+    if (qmi_message_wds_get_current_settings_output_get_ipv4_address(out, &val, NULL))
+        u32_to_ipv4_str(val, ctx->ip4_addr);
+    if (qmi_message_wds_get_current_settings_output_get_ipv4_gateway_subnet_mask(out, &val, NULL)) {
+        u32_to_ipv4_str(val, ctx->ip4_mask);
+        ctx->ip4_prefix = netmask_to_prefix(val);
+    }
+    if (qmi_message_wds_get_current_settings_output_get_ipv4_gateway_address(out, &val, NULL))
+        u32_to_ipv4_str(val, ctx->ip4_gw);
+    if (qmi_message_wds_get_current_settings_output_get_primary_ipv4_dns_address(out, &val, NULL))
+        u32_to_ipv4_str(val, ctx->ip4_dns1);
+    if (qmi_message_wds_get_current_settings_output_get_secondary_ipv4_dns_address(out, &val, NULL))
+        u32_to_ipv4_str(val, ctx->ip4_dns2);
+    qmi_message_wds_get_current_settings_output_get_mtu(out, &ctx->ip4_mtu, NULL);
+    {
+        const gchar *apn_str = NULL;
+        if (qmi_message_wds_get_current_settings_output_get_apn_name(out, &apn_str, NULL) && apn_str && apn_str[0])
+            g_strlcpy(ctx->live_apn, apn_str, sizeof(ctx->live_apn));
+    }
+
+    qmi_message_wds_get_current_settings_output_unref(out);
+
+    if (ctx->ip_family == 4) {
+        finalize_or_fail(ctx);
+        return;
+    }
+
+    /* Proceed to IPv6 WDS client allocation */
+    qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDS, QMI_CID_NONE, 10, NULL,
+                               (GAsyncReadyCallback)on_wds6_allocated, ctx);
+}
+
+static void on_v4_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsStartNetworkOutput *out =
+        qmi_client_wds_start_network_finish(client, res, &err);
+    if (!out || !qmi_message_wds_start_network_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv4 start_network failed: %s%s\n",
+                   err ? err->message : "unknown",
+                   (ctx->ip_family == 4) ? "" : "; trying IPv6");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_start_network_output_unref(out);
+        if (ctx->ip_family == 4) {
+            finalize_or_fail(ctx);
+        } else {
+            /* Proceed to IPv6 WDS client allocation for IPv6-only SIMs / APNs */
+            qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDS, QMI_CID_NONE, 10, NULL,
+                                       (GAsyncReadyCallback)on_wds6_allocated, ctx);
+        }
+        return;
+    }
+
+    qmi_message_wds_start_network_output_get_packet_data_handle(out, &ctx->pdh4, NULL);
+    qmi_message_wds_start_network_output_unref(out);
+
+    QmiMessageWdsGetCurrentSettingsInput *in = qmi_message_wds_get_current_settings_input_new();
+    qmi_message_wds_get_current_settings_input_set_requested_settings(
+        in,
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_APN_NAME |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_FAMILY |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_IP_ADDRESS |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_GATEWAY_INFO |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_DNS_ADDRESS |
+        QMI_WDS_GET_CURRENT_SETTINGS_REQUESTED_SETTINGS_MTU,
+        NULL);
+    qmi_client_wds_get_current_settings(client, in, 15, NULL,
+                                        (GAsyncReadyCallback)on_v4_settings_ready, ctx);
+    qmi_message_wds_get_current_settings_input_unref(in);
+}
+
+static void on_v4_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsSetIpFamilyOutput *out =
+        qmi_client_wds_set_ip_family_finish(client, res, &err);
+    if (!out || !qmi_message_wds_set_ip_family_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv4 set_ip_family failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_set_ip_family_output_unref(out);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qmi_message_wds_set_ip_family_output_unref(out);
+
+    QmiMessageWdsStartNetworkInput *in = qmi_message_wds_start_network_input_new();
+    if (ctx->profile_3gpp > 0)
+        qmi_message_wds_start_network_input_set_profile_index_3gpp(in, ctx->profile_3gpp, NULL);
+    if (ctx->apn && ctx->apn[0])
+        qmi_message_wds_start_network_input_set_apn(in, ctx->apn, NULL);
+    qmi_message_wds_start_network_input_set_ip_family_preference(in, QMI_WDS_IP_FAMILY_IPV4, NULL);
+
+    qmi_client_wds_start_network(client, in, 45, NULL,
+                                 (GAsyncReadyCallback)on_v4_start_ready, ctx);
+    qmi_message_wds_start_network_input_unref(in);
+}
+
+static void on_v4_bind_mux_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdsBindMuxDataPortOutput *out =
+        qmi_client_wds_bind_mux_data_port_finish(client, res, &err);
+    if (!out || !qmi_message_wds_bind_mux_data_port_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: IPv4 bind_mux_data_port failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wds_bind_mux_data_port_output_unref(out);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qmi_message_wds_bind_mux_data_port_output_unref(out);
+
+    QmiMessageWdsSetIpFamilyInput *in = qmi_message_wds_set_ip_family_input_new();
+    qmi_message_wds_set_ip_family_input_set_preference(in, QMI_WDS_IP_FAMILY_IPV4, NULL);
+    qmi_client_wds_set_ip_family(client, in, 10, NULL,
+                                 (GAsyncReadyCallback)on_v4_ip_family_ready, ctx);
+    qmi_message_wds_set_ip_family_input_unref(in);
+}
+
+static void on_wds4_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiClient *client = qmi_device_allocate_client_finish(dev, res, &err);
+    if (!client) {
+        g_printerr("u60-qmi-wwan: allocate WDS4 client failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    ctx->wds4 = QMI_CLIENT_WDS(client);
+
+    QmiMessageWdsBindMuxDataPortInput *in = qmi_message_wds_bind_mux_data_port_input_new();
+    qmi_message_wds_bind_mux_data_port_input_set_endpoint_info(
+        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_mux_id(in, ctx->mux_id, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_client_type(
+        in, QMI_WDS_CLIENT_TYPE_TETHERED, NULL);
+
+    qmi_client_wds_bind_mux_data_port(ctx->wds4, in, 10, NULL,
+                                      (GAsyncReadyCallback)on_v4_bind_mux_ready, ctx);
+    qmi_message_wds_bind_mux_data_port_input_unref(in);
+}
+
+static void start_wds_dial(AppCtx *ctx)
+{
+    qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDS, QMI_CID_NONE, 10, NULL,
+                               (GAsyncReadyCallback)((ctx->ip_family == 6) ? on_wds6_allocated : on_wds4_allocated),
+                               ctx);
+}
+
+/* ---- Optional Cold-Boot DPM + WDA setup ---- */
+
+static void on_wda_format_ready(QmiClientWda *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdaSetDataFormatOutput *out =
+        qmi_client_wda_set_data_format_finish(client, res, &err);
+    if (!out || !qmi_message_wda_set_data_format_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: WDA set_data_format failed: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+        if (out) qmi_message_wda_set_data_format_output_unref(out);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qmi_message_wda_set_data_format_output_unref(out);
+
+    start_wds_dial(ctx);
+}
+
+static void on_wda_get_format_ready(QmiClientWda *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageWdaGetDataFormatOutput *out =
+        qmi_client_wda_get_data_format_finish(client, res, &err);
+    if (out && qmi_message_wda_get_data_format_output_get_result(out, NULL)) {
+        QmiWdaLinkLayerProtocol llp = QMI_WDA_LINK_LAYER_PROTOCOL_UNKNOWN;
+        QmiWdaDataAggregationProtocol ulp = QMI_WDA_DATA_AGGREGATION_PROTOCOL_DISABLED;
+        QmiWdaDataAggregationProtocol dlp = QMI_WDA_DATA_AGGREGATION_PROTOCOL_DISABLED;
+        qmi_message_wda_get_data_format_output_get_link_layer_protocol(out, &llp, NULL);
+        qmi_message_wda_get_data_format_output_get_uplink_data_aggregation_protocol(out, &ulp, NULL);
+        qmi_message_wda_get_data_format_output_get_downlink_data_aggregation_protocol(out, &dlp, NULL);
+        if (llp == QMI_WDA_LINK_LAYER_PROTOCOL_RAW_IP &&
+            ulp == QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV5 &&
+            dlp == QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV5) {
+            /*
+             * CRITICAL on SDX75 (sdxpinn):
+             * Kernel rmnet_ipa3 (QMI_IPA_INIT_MODEM_DRIVER_REQ_V01) pre-negotiates raw-ip + qmapv5
+             * along with TLV 0x1B (flow_control=1), TLV 0x1C (tcp_coal=1, udp_coal=1), and
+             * dl_max_size=63 (GSI scatter-gather). Sending WDA_SET_DATA_FORMAT without TLV 0x1B/0x1C
+             * wipes hardware coalescing and breaks downlink! Preserve native WDA format and dial WDS.
+             */
+            qmi_message_wda_get_data_format_output_unref(out);
+            start_wds_dial(ctx);
+            return;
+        }
+    }
+    if (err) g_error_free(err);
+    if (out) qmi_message_wda_get_data_format_output_unref(out);
+
+    QmiMessageWdaSetDataFormatInput *in = qmi_message_wda_set_data_format_input_new();
+    qmi_message_wda_set_data_format_input_set_endpoint_info(
+        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
+    qmi_message_wda_set_data_format_input_set_link_layer_protocol(
+        in, QMI_WDA_LINK_LAYER_PROTOCOL_RAW_IP, NULL);
+    qmi_message_wda_set_data_format_input_set_uplink_data_aggregation_protocol(
+        in, QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV5, NULL);
+    qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_protocol(
+        in, QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV5, NULL);
+    qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_datagrams(
+        in, 30, NULL);
+    qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_size(
+        in, 32000, NULL);
+
+    qmi_client_wda_set_data_format(client, in, 10, NULL,
+                                   (GAsyncReadyCallback)on_wda_format_ready, ctx);
+    qmi_message_wda_set_data_format_input_unref(in);
+}
+
+static void on_wda_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiClient *client = qmi_device_allocate_client_finish(dev, res, &err);
+    if (!client) {
+        g_printerr("u60-qmi-wwan: allocate WDA client failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    ctx->wda = QMI_CLIENT_WDA(client);
+
+    QmiMessageWdaGetDataFormatInput *in = qmi_message_wda_get_data_format_input_new();
+    qmi_message_wda_get_data_format_input_set_endpoint_info(
+        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
+    qmi_client_wda_get_data_format(ctx->wda, in, 10, NULL,
+                                   (GAsyncReadyCallback)on_wda_get_format_ready, ctx);
+    qmi_message_wda_get_data_format_input_unref(in);
+}
+
+static void on_dpm_open_ready(QmiClientDpm *client, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessageDpmOpenPortOutput *out = qmi_client_dpm_open_port_finish(client, res, &err);
+    if (!out || !qmi_message_dpm_open_port_output_get_result(out, &err)) {
+        g_printerr("u60-qmi-wwan: DPM open_port warning/error: %s\n",
+                   err ? err->message : "unknown");
+        if (err) g_error_free(err);
+    }
+    if (out) qmi_message_dpm_open_port_output_unref(out);
+
+    qmi_device_allocate_client(ctx->dev, QMI_SERVICE_WDA, QMI_CID_NONE, 10, NULL,
+                               (GAsyncReadyCallback)on_wda_allocated, ctx);
+}
+
+static void on_dpm_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiClient *client = qmi_device_allocate_client_finish(dev, res, &err);
+    if (!client) {
+        g_printerr("u60-qmi-wwan: allocate DPM client failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    ctx->dpm = QMI_CLIENT_DPM(client);
+
+    /*
+     * On SDX75/SDXPINN QRTR (use_qmuxd=0), QMI control uses QRTR sockets directly;
+     * passing legacy SMD DATA5_CNTL in control_ports causes QMI_ERR_INTERNAL (3).
+     * Only TLV 0x11 (hardware_data_ports: embedded ep 1, consumer pipe 2, producer pipe 30) is sent.
+     */
+    GArray *hw_ports = g_array_new(FALSE, FALSE, sizeof(QmiMessageDpmOpenPortInputHardwareDataPortsElement));
+    QmiMessageDpmOpenPortInputHardwareDataPortsElement he = {
+        .endpoint_type = QMI_DATA_ENDPOINT_TYPE_EMBEDDED,
+        .interface_number = ctx->ep_iface,
+        .rx_endpoint_number = ctx->rx_pipe,
+        .tx_endpoint_number = ctx->tx_pipe,
+    };
+    g_array_append_val(hw_ports, he);
+
+    QmiMessageDpmOpenPortInput *in = qmi_message_dpm_open_port_input_new();
+    qmi_message_dpm_open_port_input_set_hardware_data_ports(in, hw_ports, NULL);
+    g_array_unref(hw_ports);
+
+    qmi_client_dpm_open_port(ctx->dpm, in, 10, NULL,
+                             (GAsyncReadyCallback)on_dpm_open_ready, ctx);
+    qmi_message_dpm_open_port_input_unref(in);
+}
+
+/* ---- Device open & QRTR bus ---- */
+
+static void on_dev_opened(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    if (!qmi_device_open_finish(dev, res, &err)) {
+        g_printerr("u60-qmi-wwan: qmi_device_open failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+
+    if (ctx->cold_init) {
+        qmi_device_allocate_client(dev, QMI_SERVICE_DPM, QMI_CID_NONE, 10, NULL,
+                                   (GAsyncReadyCallback)on_dpm_allocated, ctx);
+    } else {
+        start_wds_dial(ctx);
+    }
+}
+
+static void on_dev_created(GObject *unused, GAsyncResult *res, AppCtx *ctx)
+{
+    (void)unused;
+    GError *err = NULL;
+    ctx->dev = qmi_device_new_from_node_finish(res, &err);
+    if (!ctx->dev) {
+        g_printerr("u60-qmi-wwan: qmi_device_new_from_node failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qmi_device_open(ctx->dev, QMI_DEVICE_OPEN_FLAGS_NONE, 15, NULL,
+                    (GAsyncReadyCallback)on_dev_opened, ctx);
+}
+
+static void on_node_ready(QrtrBus *bus, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    ctx->node = qrtr_bus_wait_for_node_finish(bus, res, &err);
+    if (!ctx->node) {
+        g_printerr("u60-qmi-wwan: QRTR node %u not found: %s\n", ctx->node_id, err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qmi_device_new_from_node(ctx->node, NULL, (GAsyncReadyCallback)on_dev_created, ctx);
+}
+
+static void on_bus_ready(GObject *unused, GAsyncResult *res, AppCtx *ctx)
+{
+    (void)unused;
+    GError *err = NULL;
+    ctx->bus = qrtr_bus_new_finish(res, &err);
+    if (!ctx->bus) {
+        g_printerr("u60-qmi-wwan: qrtr_bus_new failed: %s\n", err->message);
+        g_error_free(err);
+        start_teardown(ctx, 1);
+        return;
+    }
+    qrtr_bus_wait_for_node(ctx->bus, ctx->node_id, 15000, NULL,
+                           (GAsyncReadyCallback)on_node_ready, ctx);
+}
+
+/* ---- Graceful teardown ---- */
+
+static void finish_quit(AppCtx *ctx)
+{
+    if (ctx->loop && g_main_loop_is_running(ctx->loop))
+        g_main_loop_quit(ctx->loop);
+}
+
+static void on_dev_closed(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    qmi_device_close_finish(dev, res, NULL);
+    finish_quit(ctx);
+}
+
+static void release_next_client(AppCtx *ctx);
+
+static void on_client_released(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    qmi_device_release_client_finish(dev, res, NULL);
+    release_next_client(ctx);
+}
+
+static void release_next_client(AppCtx *ctx)
+{
+    if (!ctx->dev) {
+        finish_quit(ctx);
+        return;
+    }
+    if (ctx->wds6) {
+        QmiClient *c = QMI_CLIENT(ctx->wds6);
+        ctx->wds6 = NULL;
+        qmi_device_release_client(ctx->dev, c, QMI_DEVICE_RELEASE_CLIENT_FLAGS_RELEASE_CID,
+                                  5, NULL, (GAsyncReadyCallback)on_client_released, ctx);
+        g_object_unref(c);
+        return;
+    }
+    if (ctx->wds4) {
+        QmiClient *c = QMI_CLIENT(ctx->wds4);
+        ctx->wds4 = NULL;
+        qmi_device_release_client(ctx->dev, c, QMI_DEVICE_RELEASE_CLIENT_FLAGS_RELEASE_CID,
+                                  5, NULL, (GAsyncReadyCallback)on_client_released, ctx);
+        g_object_unref(c);
+        return;
+    }
+    if (ctx->wda) {
+        QmiClient *c = QMI_CLIENT(ctx->wda);
+        ctx->wda = NULL;
+        qmi_device_release_client(ctx->dev, c, QMI_DEVICE_RELEASE_CLIENT_FLAGS_RELEASE_CID,
+                                  5, NULL, (GAsyncReadyCallback)on_client_released, ctx);
+        g_object_unref(c);
+        return;
+    }
+    if (ctx->dpm) {
+        /* Release DPM CID cleanly on exit (DPM hardware pipes remain open in MPSS until SSR) */
+        QmiClient *c = QMI_CLIENT(ctx->dpm);
+        ctx->dpm = NULL;
+        qmi_device_release_client(ctx->dev, c, QMI_DEVICE_RELEASE_CLIENT_FLAGS_RELEASE_CID,
+                                  5, NULL, (GAsyncReadyCallback)on_client_released, ctx);
+        g_object_unref(c);
+        return;
+    }
+
+    qmi_device_close_async(ctx->dev, 5, NULL, (GAsyncReadyCallback)on_dev_closed, ctx);
+}
+
+static void on_stop4_done(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    QmiMessageWdsStopNetworkOutput *out = qmi_client_wds_stop_network_finish(client, res, NULL);
+    if (out) qmi_message_wds_stop_network_output_unref(out);
+    ctx->pdh4 = 0;
+    release_next_client(ctx);
+}
+
+static void stop_v4_if_needed(AppCtx *ctx)
+{
+    if (ctx->wds4 && ctx->pdh4) {
+        QmiMessageWdsStopNetworkInput *in = qmi_message_wds_stop_network_input_new();
+        qmi_message_wds_stop_network_input_set_packet_data_handle(in, ctx->pdh4, NULL);
+        qmi_client_wds_stop_network(ctx->wds4, in, 10, NULL,
+                                    (GAsyncReadyCallback)on_stop4_done, ctx);
+        qmi_message_wds_stop_network_input_unref(in);
+    } else {
+        release_next_client(ctx);
+    }
+}
+
+static void on_stop6_done(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
+{
+    QmiMessageWdsStopNetworkOutput *out = qmi_client_wds_stop_network_finish(client, res, NULL);
+    if (out) qmi_message_wds_stop_network_output_unref(out);
+    ctx->pdh6 = 0;
+    stop_v4_if_needed(ctx);
+}
+
+static void start_teardown(AppCtx *ctx, int code)
+{
+    if (ctx->shutting_down)
+        return;
+    ctx->shutting_down = TRUE;
+    ctx->exit_code = code;
+
+    if (ctx->wds4 && ctx->ind4_id) {
+        g_signal_handler_disconnect(ctx->wds4, ctx->ind4_id);
+        ctx->ind4_id = 0;
+    }
+    if (ctx->wds6 && ctx->ind6_id) {
+        g_signal_handler_disconnect(ctx->wds6, ctx->ind6_id);
+        ctx->ind6_id = 0;
+    }
+
+    if (ctx->wds6 && ctx->pdh6) {
+        QmiMessageWdsStopNetworkInput *in = qmi_message_wds_stop_network_input_new();
+        qmi_message_wds_stop_network_input_set_packet_data_handle(in, ctx->pdh6, NULL);
+        qmi_client_wds_stop_network(ctx->wds6, in, 10, NULL,
+                                    (GAsyncReadyCallback)on_stop6_done, ctx);
+        qmi_message_wds_stop_network_input_unref(in);
+    } else {
+        stop_v4_if_needed(ctx);
+    }
+}
+
+static gboolean on_unix_signal(gpointer user_data)
+{
+    AppCtx *ctx = (AppCtx *)user_data;
+    start_teardown(ctx, 0);
+    return G_SOURCE_REMOVE;
+}
+
+int main(int argc, char **argv)
+{
+    AppCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.node_id = 3;
+    ctx.ep_iface = 1;
+    ctx.mux_id = 1;
+    ctx.profile_3gpp = 1;
+    ctx.rx_pipe = 2;
+    ctx.tx_pipe = 30;
+    ctx.ip_family = 46;
+
+    gint opt_node = 3, opt_ep = 1, opt_mux = 1, opt_prof = 1, opt_rx = 2, opt_tx = 30, opt_ipf = 46;
+    gchar *opt_apn = NULL;
+    gchar *opt_state = NULL;
+    gboolean opt_cold = FALSE;
+
+    GOptionEntry entries[] = {
+        { "node",       'n', 0, G_OPTION_ARG_INT,      &opt_node,  "QRTR modem node ID (default: 3)", "ID" },
+        { "ep-iface",   'i', 0, G_OPTION_ARG_INT,      &opt_ep,    "Embedded endpoint iface number (default: 1)", "NUM" },
+        { "mux-id",     'm', 0, G_OPTION_ARG_INT,      &opt_mux,   "RMNET mux ID (default: 1)", "MUX" },
+        { "profile",    'p', 0, G_OPTION_ARG_INT,      &opt_prof,  "3GPP profile index (default: 1, 0 to omit)", "IDX" },
+        { "apn",        'a', 0, G_OPTION_ARG_STRING,   &opt_apn,   "Explicit APN override", "APN" },
+        { "ip-family",   0,  0, G_OPTION_ARG_INT,      &opt_ipf,   "IP family: 46=dual-stack, 4=IPv4-only, 6=IPv6-only", "FAM" },
+        { "state-file", 's', 0, G_OPTION_ARG_FILENAME, &opt_state, "Write KEY=VALUE session parameters to file", "PATH" },
+        { "cold-init",  'c', 0, G_OPTION_ARG_NONE,     &opt_cold,  "Send DPM open-port + WDA QMAPv5 format before dialing", NULL },
+        { "rx-pipe",     0,  0, G_OPTION_ARG_INT,      &opt_rx,    "IPA consumer pipe ID for DPM (default: 2)", "ID" },
+        { "tx-pipe",     0,  0, G_OPTION_ARG_INT,      &opt_tx,    "IPA producer pipe ID for DPM (default: 30)", "ID" },
+        { NULL }
+    };
+
+    GError *err = NULL;
+    GOptionContext *opt_ctx = g_option_context_new("- QRTR QMI 5G session manager");
+    g_option_context_add_main_entries(opt_ctx, entries, NULL);
+    if (!g_option_context_parse(opt_ctx, &argc, &argv, &err)) {
+        g_printerr("option parse failed: %s\n", err->message);
+        g_error_free(err);
+        g_option_context_free(opt_ctx);
+        return 2;
+    }
+    g_option_context_free(opt_ctx);
+
+    ctx.node_id = (guint32)opt_node;
+    ctx.ep_iface = (guint32)opt_ep;
+    ctx.mux_id = (guint8)opt_mux;
+    ctx.profile_3gpp = (guint8)opt_prof;
+    ctx.apn = opt_apn;
+    ctx.state_file = opt_state;
+    ctx.cold_init = opt_cold;
+    ctx.rx_pipe = (guint32)opt_rx;
+    ctx.tx_pipe = (guint32)opt_tx;
+    ctx.ip_family = (opt_ipf == 4 || opt_ipf == 6) ? (guint32)opt_ipf : 46;
+
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_unix_signal_add(SIGINT, on_unix_signal, &ctx);
+    g_unix_signal_add(SIGTERM, on_unix_signal, &ctx);
+
+    qrtr_bus_new(5000, NULL, (GAsyncReadyCallback)on_bus_ready, &ctx);
+    g_main_loop_run(ctx.loop);
+
+    g_main_loop_unref(ctx.loop);
+    if (ctx.dev) g_object_unref(ctx.dev);
+    if (ctx.node) g_object_unref(ctx.node);
+    if (ctx.bus) g_object_unref(ctx.bus);
+    g_free(opt_apn);
+    g_free(opt_state);
+    return ctx.exit_code;
+}

@@ -1,0 +1,124 @@
+#!/bin/sh
+# Boot Mode Controller for ZTE U60 Pro (B31) Custom OpenWrt 25.12.6 Single-Userspace
+set -eu
+
+CUSTOM_BASE="/data/openwrt-custom"
+STATE_DIR="$CUSTOM_BASE/state"
+MODE_FILE="$STATE_DIR/boot_mode"
+FAIL_FILE="$STATE_DIR/boot_fail_count"
+STATUS_FILE="$STATE_DIR/last_boot_status"
+REASON_FILE="$STATE_DIR/last_fallback_reason"
+
+mkdir -p "$STATE_DIR"
+
+cmd="${1:-status}"
+
+show_status() {
+	active="stock-b31"
+	if [ "${container:-}" = "u60" ] || { [ -f /tmp/.u60-custom-procd.pid ] && kill -0 "$(cat /tmp/.u60-custom-procd.pid 2>/dev/null)" 2>/dev/null; } || { [ -f /etc/openwrt_release ] && grep -q "25\.12\.6" /etc/openwrt_release 2>/dev/null; }; then
+		active="openwrt-25.12.6"
+	fi
+	mode="$(cat "$MODE_FILE" 2>/dev/null || echo stock)"
+	fails="$(cat "$FAIL_FILE" 2>/dev/null || echo 0)"
+	last_st="$(cat "$STATUS_FILE" 2>/dev/null || echo none)"
+	last_rsn="$(cat "$REASON_FILE" 2>/dev/null || echo none)"
+	cur_link="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || echo none)"
+	disabled="no"
+	[ -f "$CUSTOM_BASE/DISABLE" ] && disabled="yes"
+
+	printf 'active_userspace=%s\n' "$active"
+	printf 'boot_mode=%s\n' "$mode"
+	printf 'disable_sentinel=%s\n' "$disabled"
+	printf 'boot_fail_count=%s\n' "$fails"
+	printf 'last_boot_status=%s\n' "$last_st"
+	printf 'last_fallback_reason=%s\n' "$last_rsn"
+	printf 'current_rootfs=%s\n' "$cur_link"
+}
+
+case "$cmd" in
+	status)
+		show_status
+		;;
+	once)
+		rm -f "$CUSTOM_BASE/DISABLE"
+		echo "0" > "$FAIL_FILE"
+		echo "once" > "$MODE_FILE"
+		sync
+		echo "Armed ONE-SHOT boot into OpenWrt 25.12.6 for next reboot only (reverts to stock automatically on subsequent reboot)."
+		show_status
+		;;
+	persistent)
+		rm -f "$CUSTOM_BASE/DISABLE"
+		echo "0" > "$FAIL_FILE"
+		echo "persistent" > "$MODE_FILE"
+		if [ "${container:-}" != "u60" ] && ! grep -q '"enabled"[[:space:]]*:[[:space:]]*false' "$STATE_DIR/voice.json" 2>/dev/null; then
+			for _qd in "$CUSTOM_BASE/current/usr/libexec/u60-qmi-diag" /usr/libexec/u60-qmi-diag; do
+				if [ -x "$_qd" ] && [ -x /lib/ld-musl-aarch64.so.1 ]; then
+					/lib/ld-musl-aarch64.so.1 --library-path /usr/lib:/lib "$_qd" set-voice-nv 1 >/dev/null 2>&1 || :
+					break
+				fi
+			done
+		fi
+		sync
+		echo "Enabled PERSISTENT boot into OpenWrt 25.12.6 (with 90s health watchdog + 2-strike auto-fallback to stock)."
+		show_status
+		;;
+	stock)
+		echo "0" > "$FAIL_FILE"
+		echo "stock" > "$MODE_FILE"
+		# Restore Thin_UI=1 / MBB IMS EFS config & clear cell locks so Stock B31 registers 5G cleanly on boot
+		printf '\002' > /tmp/.u60-lt02.bin
+		for _qd in /usr/libexec/u60-qmi-diag "$CUSTOM_BASE/current/usr/libexec/u60-qmi-diag"; do
+			if [ -x "$_qd" ]; then
+				if [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+					_run_qd="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib $_qd"
+				else
+					_run_qd="$_qd"
+				fi
+				$_run_qd unlock-nr >/dev/null 2>&1 || :
+				$_run_qd unlock-lte >/dev/null 2>&1 || :
+				$_run_qd efs-rm /nv/item_files/modem/nr5g/RRC/pref_freq_list >/dev/null 2>&1 || :
+				$_run_qd efs-put /nv/item_files/modem/nr5g/RRC/lock_type /tmp/.u60-lt02.bin >/dev/null 2>&1 || :
+				if [ -s "$STATE_DIR/efs-backup/irat_search_timer.orig" ]; then
+					$_run_qd efs-put /nv/item_files/modem/nas/irat_search_timer "$STATE_DIR/efs-backup/irat_search_timer.orig" >/dev/null 2>&1 || :
+				fi
+				$_run_qd set-voice-nv 0 >/dev/null 2>&1 || :
+				break
+			fi
+		done
+		rm -f /tmp/.u60-lt02.bin
+		if [ -x /usr/sbin/u60-nas-ctl ]; then
+			/usr/sbin/u60-nas-ctl reset-all >/dev/null 2>&1 || :
+		elif [ -x "$CUSTOM_BASE/current/usr/sbin/u60-nas-ctl" ] && [ -x "$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" ]; then
+			"$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" --library-path "$CUSTOM_BASE/current/usr/lib:$CUSTOM_BASE/current/lib" \
+				"$CUSTOM_BASE/current/usr/sbin/u60-nas-ctl" reset-all >/dev/null 2>&1 || :
+		fi
+		# Ensure underlying Stock /etc/misc/wifi/WCNSS_qcom_cfg.ini (if not currently bind-mounted) has factory gIPAConfig=0x46d
+		if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
+			for _wini in /zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini /proc/1/root/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini; do
+				if [ -f "$_wini" ] && grep -q '^gIPAConfig=0$' "$_wini" 2>/dev/null; then
+					cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "$_wini" 2>/dev/null || :
+					chmod 0644 "$_wini" 2>/dev/null || :
+				fi
+			done
+		fi
+		sync
+		echo "Set next boot to Stock B31 firmware (restored MBB Thin_UI=1 & cleared cell locks)."
+		show_status
+		;;
+	uninstall-hook)
+		echo "stock" > "$MODE_FILE"
+		umount /etc/init.d/zte_topsw_devui /usr/ui/startdui.sh 2>/dev/null || :
+		if [ -f /etc/rc.common.stock ]; then
+			cp -pf /etc/rc.common.stock /etc/rc.common
+			sync
+			echo "Restored original /etc/rc.common from /etc/rc.common.stock."
+		else
+			echo "Note: run uninstall-hook from host namespace where /etc/rc.common.stock resides."
+		fi
+		;;
+	*)
+		echo "Usage: $0 {status|once|persistent|stock|uninstall-hook}" >&2
+		exit 2
+		;;
+esac

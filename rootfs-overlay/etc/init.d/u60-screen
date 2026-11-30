@@ -1,0 +1,38 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=12
+USE_PROCD=1
+
+start_service() {
+	# Ensure signed Sitronix touchscreen driver is loaded for /dev/input/event3
+	if ! lsmod 2>/dev/null | grep -q '^sitronix_ts'; then
+		chroot /proc/1/root /sbin/insmod /lib/modules/sitronix-ts.ko >/dev/null 2>&1 || :
+	fi
+
+	# Smoothly hand off DRM master (/dev/dri/card0) from early S03 u60-bootsplash with zero black flash
+	echo "3|启动服务" > /proc/1/root/tmp/.u60-boot-stage 2>/dev/null || :
+	if [ -f /proc/1/root/tmp/.u60-bootsplash.pid ]; then
+		_bspid="$(cat /proc/1/root/tmp/.u60-bootsplash.pid 2>/dev/null || :)"
+		if [ -n "$_bspid" ] && kill -0 "$_bspid" 2>/dev/null; then
+			kill -TERM "$_bspid" 2>/dev/null || :
+			for _w in 1 2 3 4 5 6; do
+				kill -0 "$_bspid" 2>/dev/null || break
+				usleep 40000 2>/dev/null || sleep 1
+			done
+			kill -KILL "$_bspid" 2>/dev/null || :
+		fi
+		rm -f /proc/1/root/tmp/.u60-bootsplash.pid 2>/dev/null || :
+	fi
+
+	procd_open_instance u60_screen
+	procd_set_param command /usr/sbin/u60-screen-ui
+	procd_set_param respawn 3600 3 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	echo 0 > /sys/class/leds/led:lcd/brightness 2>/dev/null || :
+}

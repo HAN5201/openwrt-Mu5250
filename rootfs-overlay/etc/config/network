@@ -1,0 +1,38 @@
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config globals 'globals'
+	option ula_prefix 'fd60:b31:5250::/48'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	option bridge_empty '1'
+	option macaddr '02:52:50:00:01:fe'
+	list ports 'ecm0'
+	list ports 'rndis0'
+	list ports 'usb0'
+	list ports 'usb1'
+	list ports 'ncm0'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.0.1'
+	option netmask '255.255.255.0'
+	option ip6assign '64'
+
+config device 'ipa_dev'
+	option name 'rmnet_ipa0'
+	option external '1'
+
+config device 'wan_dev'
+	option name 'rmnet_data0'
+	option external '1'
+
+config interface 'wan'
+	option device 'rmnet_data0'
+	option proto 'none'

@@ -1,0 +1,116 @@
+#!/bin/sh
+# BusyBox udhcpc hook for ZTE U60 Pro Wi-Fi Repeater (wlan0 STA -> WAN metric 5)
+set -u
+
+IFACE="${interface:-wlan0}"
+STATE_JSON="/tmp/run/u60-repeater.json"
+RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+RESOLV_5G_BAK="/tmp/resolv.conf.d/resolv.conf.5g"
+METRIC="$(uci -q get u60_wifi.repeater.metric 2>/dev/null || echo 5)"
+CUSTOM_DNS="$(uci -q get u60_wifi.repeater.custom_dns 2>/dev/null || echo '')"
+
+mkdir -p /tmp/run /tmp/resolv.conf.d
+
+restore_5g_dns() {
+	if [ -f "$RESOLV_5G_BAK" ]; then
+		cp -f "$RESOLV_5G_BAK" "$RESOLV_AUTO" 2>/dev/null || :
+	fi
+}
+
+case "${1:-}" in
+	deconfig)
+		ip -4 route del default dev "$IFACE" 2>/dev/null || :
+		ip -4 addr flush dev "$IFACE" 2>/dev/null || :
+		restore_5g_dns
+		cat > "${STATE_JSON}.tmp" <<EOF
+{"active":false,"iface":"$IFACE","ip":"","gw":"","dns":"","subnet_conflict":false}
+EOF
+		mv "${STATE_JSON}.tmp" "$STATE_JSON"
+		echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
+		[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh >/dev/null 2>&1 || :
+		;;
+
+	bound|renew)
+		LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null || echo 192.168.0.1)"
+		LAN_MASK="$(uci -q get network.lan.netmask 2>/dev/null || echo 255.255.255.0)"
+		PREFIX="${subnet:-255.255.255.0}"
+
+		if awk -v lip="$LAN_IP" -v lmk="$LAN_MASK" -v uip="$ip" -v umk="$PREFIX" '
+			function ip2u(s, a, n) {
+				n = split(s, a, ".")
+				if (n != 4) return -1
+				return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
+			}
+			BEGIN {
+				lu = ip2u(lip); lm = ip2u(lmk); uu = ip2u(uip); um = ip2u(umk)
+				if (lu < 0 || lm <= 0 || uu < 0 || um <= 0) exit 1
+				m = (lm < um) ? lm : um
+				blk = 4294967296 - m
+				if (blk <= 0) exit 1
+				exit (int(lu / blk) == int(uu / blk)) ? 0 : 1
+			}
+		'; then
+			# Prevent breaking br-lan management if upstream router subnet overlaps with LAN!
+			ip -4 route del default dev "$IFACE" 2>/dev/null || :
+			ip -4 addr flush dev "$IFACE" 2>/dev/null || :
+			restore_5g_dns
+			cat > "${STATE_JSON}.tmp" <<EOF
+{"active":false,"iface":"$IFACE","ip":"$ip","gw":"${router:-}","dns":"${dns:-}","subnet_conflict":true}
+EOF
+			mv "${STATE_JSON}.tmp" "$STATE_JSON"
+			echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
+			logger -t u60-repeater "Subnet conflict: upstream $ip/$PREFIX clashes with LAN $LAN_IP/$LAN_MASK" 2>/dev/null || :
+			exit 0
+		fi
+		ip -4 addr flush dev "$IFACE" 2>/dev/null || :
+		ip -4 addr add "${ip}/${PREFIX}" broadcast "${broadcast:-+}" dev "$IFACE" 2>/dev/null || \
+			ifconfig "$IFACE" "$ip" netmask "$PREFIX" up
+
+		GW_FIRST=""
+		for gw in ${router:-}; do
+			GW_FIRST="$gw"
+			ip -4 route replace "${gw}/32" dev "$IFACE" 2>/dev/null || :
+			ip -4 route replace default via "$gw" dev "$IFACE" metric "${METRIC:-5}"
+			break
+		done
+
+		# Demote rmnet_data0 metric=10 -> metric=20 if still at 10 so Wi-Fi WWAN takes priority cleanly
+		R5G_GW="$(ip -4 route show default dev rmnet_data0 2>/dev/null | awk '/via/{print $3; exit}')"
+		if ip -4 route show default dev rmnet_data0 2>/dev/null | grep -q "metric 10"; then
+			if [ -n "$R5G_GW" ]; then
+				ip -4 route replace default via "$R5G_GW" dev rmnet_data0 metric 20 2>/dev/null || :
+			else
+				ip -4 route replace default dev rmnet_data0 metric 20 2>/dev/null || :
+			fi
+			ip -4 route del default dev rmnet_data0 metric 10 2>/dev/null || :
+		fi
+
+		# Save 5G resolv.conf snapshot if not saved yet, then write upstream Wi-Fi DNS
+		if [ -f "$RESOLV_AUTO" ] && ! grep -q '^# u60-repeater$' "$RESOLV_AUTO" 2>/dev/null; then
+			cp -f "$RESOLV_AUTO" "$RESOLV_5G_BAK" 2>/dev/null || :
+		fi
+
+		DNS_LIST="${CUSTOM_DNS:-${dns:-}}"
+		if [ -n "$DNS_LIST" ]; then
+			{
+				echo "# u60-repeater"
+				for ns in $DNS_LIST; do
+					echo "nameserver $ns"
+				done
+				[ -f "$RESOLV_5G_BAK" ] && grep '^nameserver ' "$RESOLV_5G_BAK" 2>/dev/null || :
+			} > "${RESOLV_AUTO}.tmp"
+			mv "${RESOLV_AUTO}.tmp" "$RESOLV_AUTO"
+		fi
+
+		TS="$(date +%s 2>/dev/null || echo 0)"
+		cat > "${STATE_JSON}.tmp" <<EOF
+{"active":true,"iface":"$IFACE","ip":"$ip","mask":"$PREFIX","gw":"$GW_FIRST","dns":"$DNS_LIST","lease":${lease:-3600},"ts":$TS,"subnet_conflict":false}
+EOF
+		mv "${STATE_JSON}.tmp" "$STATE_JSON"
+		echo 1 > /tmp/.u60-force-slow 2>/dev/null || :
+		[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh >/dev/null 2>&1 || :
+		logger -t u60-repeater "Connected $IFACE ip=$ip gw=$GW_FIRST metric=$METRIC" 2>/dev/null || :
+		;;
+esac
+
+exit 0
