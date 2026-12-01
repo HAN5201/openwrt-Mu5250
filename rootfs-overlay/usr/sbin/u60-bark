@@ -75,7 +75,7 @@ function html_escape(s) {
 
 function parse_curl_snippet(raw) {
 	let s = trim('' + (raw || ''));
-	if (!match(s, /^curl[\s\t]/i)) return null;
+	if (!match(s, /^curl[ \t\r\n]/i)) return null;
 	s = replace(s, /\\\r?\n/g, ' ');
 
 	// Tokenize shell single/double quoted arguments safely without executing shell
@@ -219,21 +219,21 @@ function normalize_tg_inputs(api_base, token, chat_id) {
 	if (parsed && parsed.url) {
 		token = parsed.url;
 		if (!chat_id && parsed.body) {
-			let cm = match(parsed.body, /chat_id["'=:\s]+(-?[0-9A-Za-z_@]+)/);
+			let cm = match(parsed.body, /chat_id["'=: \t]+(-?[0-9A-Za-z_@]+)/);
 			if (cm) chat_id = cm[1];
 		}
 	}
 
-	let um = match(token, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(?:\/[^?]*)?(?:\?(.*))?$/i);
+	let um = match(token, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(\/[^?]*)?(\?(.*))?$/i);
 	if (!um && match(api_base, /\/bot[0-9]+:/i)) {
-		um = match(api_base, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(?:\/[^?]*)?(?:\?(.*))?$/i);
+		um = match(api_base, /^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(\/[^?]*)?(\?(.*))?$/i);
 	}
 	if (um) {
 		api_base = um[1];
 		token = um[2];
-		if (!chat_id && um[3]) {
-			let qm = match(um[3], /(?:^|&)chat_id=([^&]+)/);
-			if (qm) chat_id = qm[1];
+		if (!chat_id && um[5]) {
+			let qm = match(um[5], /(^|&)chat_id=([^&]+)/);
+			if (qm) chat_id = qm[2];
 		}
 	}
 	if (match(token, /^bot[0-9]+:[A-Za-z0-9_-]+$/i)) {
@@ -264,7 +264,7 @@ function normalize_webhook_inputs(url, method, ctype, headers, body) {
 		if (parsed.content_type) ctype = parsed.content_type;
 		if (!headers && parsed.headers) headers = parsed.headers;
 		if (!body && parsed.body) body = parsed.body;
-	} else if (match(body, /^curl[\s\t]/i)) {
+	} else if (match(body, /^curl[ \t\r\n]/i)) {
 		let pb = parse_curl_snippet(body);
 		if (pb) {
 			if (!url) url = pb.url;
