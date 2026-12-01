@@ -35,15 +35,148 @@ function isValidImei(imei) {
 	return calcLuhnCheckDigit(imei.slice(0, 14)) === imei.charAt(14);
 }
 
+function parseCurlCmdText(raw) {
+	var s = String(raw || '').trim();
+	if (!/^curl[\s\t]/i.test(s)) return null;
+	s = s.replace(/\\\r?\n/g, ' ');
+	var toks = [], cur = '', inSq = false, inDq = false;
+	for (var i = 0; i < s.length; i++) {
+		var ch = s.charAt(i);
+		if (inSq) {
+			if (ch === "'") inSq = false; else cur += ch;
+		} else if (inDq) {
+			if (ch === '\\' && i + 1 < s.length) {
+				var nx = s.charAt(i + 1);
+				if (nx === '"' || nx === '\\' || nx === '$') { cur += nx; i++; } else cur += ch;
+			} else if (ch === '"') inDq = false;
+			else cur += ch;
+		} else {
+			if (ch === "'") inSq = true;
+			else if (ch === '"') inDq = true;
+			else if (ch === '\\' && i + 1 < s.length) { cur += s.charAt(++i); }
+			else if (/\s/.test(ch)) { if (cur.length) { toks.push(cur); cur = ''; } }
+			else cur += ch;
+		}
+	}
+	if (cur.length) toks.push(cur);
+	var url = '', method = '', ctype = '', hdrs = [], data = [], forceGet = false;
+	for (var j = 1; j < toks.length; j++) {
+		var t = toks[j];
+		if ((t === '-X' || t === '--request') && j + 1 < toks.length) method = toks[++j].trim().toUpperCase();
+		else if ((t === '-H' || t === '--header') && j + 1 < toks.length) {
+			var hv = toks[++j].trim();
+			var cm = hv.match(/^content-type\s*:\s*(.+)$/i);
+			if (cm) ctype = cm[1].split(';')[0].trim();
+			else if (hv) hdrs.push(hv);
+		} else if ((t === '-d' || t === '--data' || t === '--data-raw' || t === '--data-binary' || t === '--data-urlencode' || t === '--json') && j + 1 < toks.length) {
+			if (t === '--json' && !ctype) ctype = 'application/json';
+			data.push(toks[++j]);
+		} else if (t === '--url' && j + 1 < toks.length) url = toks[++j].trim();
+		else if (t === '-G' || t === '--get') forceGet = true;
+		else if (/^https?:\/\//i.test(t) && !url) url = t.trim();
+	}
+	if (!url) return null;
+	var body = data.join('&');
+	if (forceGet && body) {
+		url += (url.indexOf('?') >= 0 ? '&' : '?') + body;
+		body = '';
+		method = 'GET';
+	}
+	if (!method) method = body ? 'POST' : 'GET';
+	if (!ctype) {
+		var bt = body.trim();
+		ctype = (bt.charAt(0) === '{' || bt.charAt(0) === '[') ? 'application/json' : (bt ? 'application/x-www-form-urlencoded' : 'application/json');
+	}
+	if (!/\{(text|body|title|content|code|sender|time|subtitle)\}/.test(body) &&
+	    /(qyapi\.weixin\.qq\.com|oapi\.dingtalk\.com|open\.feishu\.cn|open\.larksuite\.com|sctapi\.ftqq\.com|pushplus\.plus)/i.test(url)) {
+		body = '';
+	}
+	return { url: url, method: method === 'GET' ? 'GET' : 'POST', content_type: ctype, headers: hdrs.join('\n'), body: body };
+}
+
 function splitBarkUrlIfPasted() {
 	var keyEl = document.getElementById('u60-bark-key');
 	var srvEl = document.getElementById('u60-bark-server');
 	if (!keyEl || !srvEl) return;
 	var v = (keyEl.value || '').trim();
+	var pc = parseCurlCmdText(v);
+	if (pc && pc.url) v = pc.url;
 	var m = v.match(/^(https?:\/\/[^\/]+)\/+([^\/\?\s]+)/);
 	if (m) {
 		srvEl.value = m[1];
 		keyEl.value = m[2];
+	}
+	if (keyEl.value.trim()) {
+		var chk = document.getElementById('u60-ch-bark-en');
+		if (chk) chk.checked = true;
+	}
+}
+
+function splitTgUrlIfPasted() {
+	var tokEl = document.getElementById('u60-tg-token');
+	var cidEl = document.getElementById('u60-tg-chatid');
+	var apiEl = document.getElementById('u60-tg-api');
+	if (!tokEl) return;
+	var v = (tokEl.value || '').trim();
+	var pc = parseCurlCmdText(v);
+	if (pc && pc.url) {
+		v = pc.url;
+		if (cidEl && !cidEl.value.trim() && pc.body) {
+			var bm = pc.body.match(/chat_id["'=:\s]+(-?[0-9A-Za-z_@]+)/);
+			if (bm) cidEl.value = bm[1];
+		}
+	}
+	var m = v.match(/^(https?:\/\/[^\/]+)\/+bot([0-9]+:[A-Za-z0-9_-]+)(?:\/[^?]*)?(?:\?(.*))?$/i);
+	if (m) {
+		if (apiEl) apiEl.value = m[1];
+		tokEl.value = m[2];
+		if (cidEl && !cidEl.value.trim() && m[3]) {
+			var qm = m[3].match(/(?:^|&)chat_id=([^&]+)/);
+			if (qm) cidEl.value = decodeURIComponent(qm[1]);
+		}
+	} else if (/^bot[0-9]+:/i.test(v)) {
+		tokEl.value = v.slice(3);
+	}
+	if (tokEl.value.trim() && cidEl && cidEl.value.trim()) {
+		var chk = document.getElementById('u60-ch-tg-en');
+		if (chk) chk.checked = true;
+	}
+}
+
+function normalizeWecomInput() {
+	var el = document.getElementById('u60-wecom-url');
+	if (!el) return;
+	var v = (el.value || '').trim();
+	var pc = parseCurlCmdText(v);
+	if (pc && pc.url) v = pc.url;
+	if (/^[A-Za-z0-9_-]{16,}$/.test(v)) {
+		v = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=' + v;
+	}
+	el.value = v;
+	if (v) {
+		var chk = document.getElementById('u60-ch-wecom-en');
+		if (chk) chk.checked = true;
+	}
+}
+
+function parseWebhookCurlInput() {
+	var urlEl = document.getElementById('u60-wh-url');
+	var mthEl = document.getElementById('u60-wh-method');
+	var ctEl  = document.getElementById('u60-wh-ctype');
+	var hdrEl = document.getElementById('u60-wh-headers');
+	var bdyEl = document.getElementById('u60-wh-body');
+	if (!urlEl) return;
+	var pc = parseCurlCmdText(urlEl.value);
+	if (pc) {
+		urlEl.value = pc.url;
+		if (mthEl) mthEl.value = pc.method;
+		if (ctEl && pc.content_type) ctEl.value = pc.content_type;
+		if (hdrEl && pc.headers && !hdrEl.value.trim()) hdrEl.value = pc.headers;
+		if (bdyEl && pc.body && !bdyEl.value.trim()) bdyEl.value = pc.body;
+	}
+	if (urlEl.value.trim()) {
+		var chk = document.getElementById('u60-ch-wh-en');
+		if (chk) chk.checked = true;
 	}
 }
 
@@ -110,7 +243,7 @@ return view.extend({
 	buildBarkHistBox: function(hist) {
 		if (!hist || !hist.length) {
 			return E('div', { 'style': 'font-size:12px;opacity:0.68;padding:8px 0;' }, [
-				'暂无推送记录。填写 Bark Device Key 后可点击「发送测试通知」验证推送状态。'
+				'暂无推送记录。配置任一推送通道（企业微信 / Telegram / 自定义 curl 链接 / Bark）后可点击「发送测试通知」验证。'
 			]);
 		}
 		return E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;margin-top:10px;' },
@@ -122,6 +255,9 @@ return view.extend({
 						E('span', {
 							'style': 'padding:1px 7px;border-radius:999px;font-weight:700;color:#fff;background:' + (h.ok ? '#10b981' : '#ef4444')
 						}, [ h.ok ? '发送成功' : ('发送失败 ' + (h.http_code || '')) ]),
+						h.channel ? E('span', {
+							'style': 'padding:1px 7px;border-radius:6px;font-weight:600;background:rgba(59,130,246,0.15);color:#3b82f6;'
+						}, [ h.channel ]) : '',
 						E('b', {}, [ h.sender || '' ]),
 						h.code ? E('span', { 'style': 'color:#3b82f6;font-weight:700;' }, [ '[验证码 ' + h.code + ']' ]) : '',
 						E('span', { 'style': 'opacity:0.8;' }, [ h.preview || '' ])
@@ -129,6 +265,16 @@ return view.extend({
 					E('span', { 'style': 'opacity:0.65;font-family:monospace;' }, [ h.push_time || '' ])
 				]);
 			})
+		);
+	},
+
+	hasFormAnyChannel: function(form) {
+		if (!form) return false;
+		return !!(
+			(form.bark_enabled && form.device_key) ||
+			(form.wecom_enabled && form.wecom_webhook) ||
+			(form.tg_enabled && form.tg_bot_token && form.tg_chat_id) ||
+			(form.webhook_enabled && form.webhook_url)
 		);
 	},
 
@@ -141,25 +287,65 @@ return view.extend({
 			if (el) dom.content(el, self.buildBarkHistBox(b.history || []));
 			var badge = document.getElementById('u60-bark-status-badge');
 			if (badge && b.config) {
-				badge.style.background = (b.config.enabled && b.config.device_key) ? '#10b981' : '#64748b';
-				badge.textContent = (b.config.enabled && b.config.device_key) ? '已启用' : '未启用';
+				var chs = Array.isArray(b.active_channels) ? b.active_channels : [];
+				var on = !!(b.config.enabled && chs.length > 0);
+				badge.style.background = on ? '#10b981' : '#64748b';
+				badge.textContent = on ? ('已启用 · ' + (b.channel_label || '多通道')) : (chs.length > 0 ? ('未启用 (' + (b.channel_label || '') + ')') : '未启用');
 			}
+			self.syncChannelDots();
 		});
 	},
 
-	collectBarkForm: function() {
-		splitBarkUrlIfPasted();
+	syncChannelDots: function() {
+		var f = this.collectBarkForm(true);
+		var map = {
+			wecom: !!(f.wecom_enabled && f.wecom_webhook),
+			tg: !!(f.tg_enabled && f.tg_bot_token && f.tg_chat_id),
+			webhook: !!(f.webhook_enabled && f.webhook_url),
+			bark: !!(f.bark_enabled && f.device_key)
+		};
+		Object.keys(map).forEach(function(k) {
+			var dot = document.getElementById('u60-ch-dot-' + k);
+			if (dot) dot.style.background = map[k] ? '#10b981' : 'rgba(148,163,184,0.45)';
+		});
+	},
+
+	collectBarkForm: function(skipNormalize) {
+		if (!skipNormalize) {
+			splitBarkUrlIfPasted();
+			splitTgUrlIfPasted();
+			normalizeWecomInput();
+			parseWebhookCurlInput();
+		}
+		var g = function(id) { return document.getElementById(id); };
 		return {
-			enabled: document.getElementById('u60-bark-en').checked,
-			device_key: (document.getElementById('u60-bark-key').value || '').trim(),
-			server: (document.getElementById('u60-bark-server').value || 'https://api.day.app').trim(),
-			level: document.getElementById('u60-bark-level').value,
-			sound: document.getElementById('u60-bark-sound').value,
-			group: (document.getElementById('u60-bark-group').value || 'U60Pro短信').trim(),
-			auto_copy_code: document.getElementById('u60-bark-autocopy').checked,
-			auto_delete_pushed: document.getElementById('u60-bark-autodel').checked,
-			auto_read_sms: document.getElementById('u60-bark-autoreadsms').checked,
-			auto_read_missed_call: document.getElementById('u60-bark-autoreadmc').checked
+			enabled: !!(g('u60-bark-en') && g('u60-bark-en').checked),
+			bark_enabled: !!(g('u60-ch-bark-en') && g('u60-ch-bark-en').checked),
+			device_key: ((g('u60-bark-key') && g('u60-bark-key').value) || '').trim(),
+			server: ((g('u60-bark-server') && g('u60-bark-server').value) || 'https://api.day.app').trim(),
+			level: (g('u60-bark-level') && g('u60-bark-level').value) || 'timeSensitive',
+			sound: (g('u60-bark-sound') && g('u60-bark-sound').value) || '',
+			group: ((g('u60-bark-group') && g('u60-bark-group').value) || 'U60Pro短信').trim(),
+
+			wecom_enabled: !!(g('u60-ch-wecom-en') && g('u60-ch-wecom-en').checked),
+			wecom_webhook: ((g('u60-wecom-url') && g('u60-wecom-url').value) || '').trim(),
+
+			tg_enabled: !!(g('u60-ch-tg-en') && g('u60-ch-tg-en').checked),
+			tg_bot_token: ((g('u60-tg-token') && g('u60-tg-token').value) || '').trim(),
+			tg_chat_id: ((g('u60-tg-chatid') && g('u60-tg-chatid').value) || '').trim(),
+			tg_api_base: ((g('u60-tg-api') && g('u60-tg-api').value) || 'https://api.telegram.org').trim(),
+
+			webhook_enabled: !!(g('u60-ch-wh-en') && g('u60-ch-wh-en').checked),
+			webhook_url: ((g('u60-wh-url') && g('u60-wh-url').value) || '').trim(),
+			webhook_method: (g('u60-wh-method') && g('u60-wh-method').value) || 'POST',
+			webhook_content_type: (g('u60-wh-ctype') && g('u60-wh-ctype').value) || 'application/json',
+			webhook_headers: ((g('u60-wh-headers') && g('u60-wh-headers').value) || '').trim(),
+			webhook_body: ((g('u60-wh-body') && g('u60-wh-body').value) || '').trim(),
+
+			auto_copy_code: !!(g('u60-bark-autocopy') && g('u60-bark-autocopy').checked),
+			auto_delete_pushed: !!(g('u60-bark-autodel') && g('u60-bark-autodel').checked),
+			auto_read_sms: !!(g('u60-bark-autoreadsms') && g('u60-bark-autoreadsms').checked),
+			auto_read_missed_call: !!(g('u60-bark-autoreadmc') && g('u60-bark-autoreadmc').checked)
 		};
 	},
 
@@ -292,14 +478,14 @@ return view.extend({
 									var j = {};
 									try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 									if (j.ok) {
-										toastInfo('已推送该条短信至 Bark');
+										toastInfo('已推送该条短信 (' + (j.channel || '消息推送') + ')');
 										self.refreshBarkHist();
 									} else {
-										ui.addNotification(null, E('p', 'Bark 推送失败：' + (j.error || j.message || '请先配置 Bark Device Key')), 'warning');
+										ui.addNotification(null, E('p', '消息推送失败：' + (j.error || j.message || '请先配置并启用推送通道')), 'warning');
 									}
 								});
 							}
-						}, [ '推送至 Bark' ]),
+						}, [ '手动推送' ]),
 						E('button', {
 							'class': 'cbi-button cbi-button-remove',
 							'style': 'padding:2px 10px;font-size:12px;',
@@ -354,19 +540,85 @@ return view.extend({
 			E('h2', {}, [ '短信管理 · 消息推送 · 测速源 · 设备识别码 · AT 终端' ])
 		]);
 
-		// 1. Bark Automatic SMS Notification Card
-		var barkActive = !!(bcfg.enabled && bcfg.device_key);
+		// 1. Multi-Channel Automatic SMS & Call Push Notification Card
+		var initChs = Array.isArray(barkObj.active_channels) ? barkObj.active_channels : [];
+		var initChLbl = barkObj.channel_label || '未配置';
+		var barkActive = !!(bcfg.enabled && initChs.length > 0);
+		var initTab = 'wecom';
+		if (bcfg.wecom_enabled && bcfg.wecom_webhook) initTab = 'wecom';
+		else if (bcfg.tg_enabled && bcfg.tg_bot_token) initTab = 'tg';
+		else if (bcfg.webhook_enabled && bcfg.webhook_url) initTab = 'webhook';
+		else if (bcfg.device_key) initTab = 'bark';
+
+		var switchChanTab = function(tabKey) {
+			['wecom', 'tg', 'webhook', 'bark'].forEach(function(k) {
+				var btn = document.getElementById('u60-ch-tab-' + k);
+				var pane = document.getElementById('u60-ch-pane-' + k);
+				if (btn) {
+					var act = (k === tabKey);
+					btn.style.background = act ? '#2563eb' : 'rgba(148,163,184,0.12)';
+					btn.style.color = act ? '#ffffff' : 'inherit';
+					btn.style.borderColor = act ? '#2563eb' : 'rgba(148,163,184,0.28)';
+				}
+				if (pane) pane.style.display = (k === tabKey) ? 'block' : 'none';
+			});
+		};
+
+		var runSingleChanTest = function(chKey, chTitle) {
+			var form = self.collectBarkForm();
+			if (chKey === 'wecom' && !form.wecom_webhook) {
+				ui.addNotification(null, E('p', '请先填写企业微信群机器人 Webhook 地址或 Key'), 'warning');
+				return;
+			}
+			if (chKey === 'tg' && (!form.tg_bot_token || !form.tg_chat_id)) {
+				ui.addNotification(null, E('p', '请先填写完整的 Telegram Bot Token 与 Chat ID'), 'warning');
+				return;
+			}
+			if (chKey === 'webhook' && !form.webhook_url) {
+				ui.addNotification(null, E('p', '请先填写 Webhook 请求地址或粘贴 curl 命令'), 'warning');
+				return;
+			}
+			if (chKey === 'bark' && !form.device_key) {
+				ui.addNotification(null, E('p', '请先填写 Bark Device Key 或完整推送链接'), 'warning');
+				return;
+			}
+			form.test_channel = chKey;
+			return fs.exec('/usr/sbin/u60-bark', [ 'test', JSON.stringify(form) ]).then(function(res) {
+				var j = {};
+				try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+				self.refreshBarkHist();
+				if (j.ok) toastInfo(chTitle + ' 测试通知发送成功');
+				else ui.addNotification(null, E('p', chTitle + ' 测试失败：' + (j.message || j.error || res.stdout || '')), 'danger');
+			});
+		};
+
+		var makeChanTabBtn = function(key, label, isReady) {
+			var act = (key === initTab);
+			return E('button', {
+				'id': 'u60-ch-tab-' + key,
+				'type': 'button',
+				'style': 'display:inline-flex;align-items:center;gap:7px;padding:6px 14px;border-radius:999px;font-size:12.5px;font-weight:700;cursor:pointer;border:1px solid ' + (act ? '#2563eb' : 'rgba(148,163,184,0.28)') + ';background:' + (act ? '#2563eb' : 'rgba(148,163,184,0.12)') + ';color:' + (act ? '#ffffff' : 'inherit') + ';',
+				'click': function() { switchChanTab(key); }
+			}, [
+				E('span', {
+					'id': 'u60-ch-dot-' + key,
+					'style': 'width:8px;height:8px;border-radius:50%;display:inline-block;background:' + (isReady ? '#10b981' : 'rgba(148,163,184,0.45)') + ';'
+				}),
+				label
+			]);
+		};
+
 		var barkSec = E('div', {
 			'class': 'cbi-section',
 			'style': 'padding:18px;border-radius:12px;border:1px solid ' + (barkActive ? 'rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.25)') + ';'
 		}, [
-			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;' }, [
+			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-					E('h3', { 'style': 'margin:0;' }, [ '1. 消息推送通知 (Bark)' ]),
+					E('h3', { 'style': 'margin:0;' }, [ '1. 多通道消息实时推送 (企业微信 · Telegram · Webhook · Bark)' ]),
 					E('span', {
 						'id': 'u60-bark-status-badge',
 						'style': 'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;color:#fff;background:' + (barkActive ? '#10b981' : '#64748b')
-					}, [ barkActive ? '已启用' : '未启用' ])
+					}, [ barkActive ? ('已启用 · ' + initChLbl) : (initChs.length > 0 ? ('未启用 (' + initChLbl + ')') : '未启用') ])
 				]),
 				E('label', { 'style': 'display:inline-flex;align-items:center;gap:8px;font-weight:700;cursor:pointer;' }, [
 					E('input', {
@@ -375,87 +627,291 @@ return view.extend({
 						'checked': bcfg.enabled ? '' : null,
 						'change': function(ev) {
 							var form = self.collectBarkForm();
-							if (form.enabled && !form.device_key) {
+							if (form.enabled && !self.hasFormAnyChannel(form)) {
 								ev.target.checked = false;
-								ui.addNotification(null, E('p', '启用自动推送前请先填写 Bark Device Key 或完整推送地址'), 'warning');
+								ui.addNotification(null, E('p', '启用自动推送前，请先在下方至少勾选并填写一个推送通道（企业微信 / Telegram / Webhook / Bark）'), 'warning');
 								return;
 							}
 							return fs.exec('/usr/sbin/u60-bark', [ 'set', JSON.stringify(form) ]).then(function(res) {
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 								self.refreshBarkHist();
-								if (j.ok) toastInfo(form.enabled ? '已启用新短信自动推送' : '已关闭 Bark 自动推送');
+								if (j.ok) toastInfo(form.enabled ? ('已启用消息自动推送 (' + (j.channel_label || '') + ')') : '已关闭消息自动推送');
 							});
 						}
 					}),
-					'启用新短信自动转发'
+					'启用自动消息推送总开关'
 				])
 			]),
-			E('p', { 'style': 'font-size:13px;opacity:0.8;margin-top:0;margin-bottom:14px;' }, [
-				'支持直接粘贴 Bark 完整推送链接（如 ',
-				E('code', {}, [ 'https://api.day.app/<DeviceKey>/' ]),
-				'）或单独填写 Device Key；长短信将在自动拼接完整后发送，识别到验证码时自动附加复制参数。'
+			E('p', { 'style': 'font-size:13px;opacity:0.8;margin-top:0;margin-bottom:12px;' }, [
+				'支持同时启用一个或多个推送通道；所有接口均通过本机 ',
+				E('code', {}, [ 'curl' ]),
+				' 发起，支持直接粘贴官方示例 ',
+				E('code', {}, [ 'curl ...' ]),
+				' 命令自动识别提取地址与参数。长短信自动拼接完整后推送，验证码自动提取。'
 			]),
-			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;' }, [
-				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Bark Device Key（多设备以逗号分隔）' ]),
-					E('input', {
-						'id': 'u60-bark-key',
-						'type': 'text',
-						'class': 'cbi-input-text',
-						'style': 'width:100%;font-family:monospace;',
-						'placeholder': '例如 AbCdEfGh123456 或 https://api.day.app/AbCd...',
-						'value': bcfg.device_key || '',
-						'blur': splitBarkUrlIfPasted
-					})
-				]),
-				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Bark 服务器地址' ]),
-					E('input', {
-						'id': 'u60-bark-server',
-						'type': 'text',
-						'class': 'cbi-input-text',
-						'style': 'width:100%;font-family:monospace;',
-						'placeholder': 'https://api.day.app',
-						'value': bcfg.server || 'https://api.day.app'
-					})
-				]),
-				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '通知提醒级别' ]),
-					E('select', { 'id': 'u60-bark-level', 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
-						E('option', { 'value': 'timeSensitive', 'selected': (!bcfg.level || bcfg.level === 'timeSensitive') ? '' : null }, [ '时效性通知 (Time Sensitive)' ]),
-						E('option', { 'value': 'active', 'selected': bcfg.level === 'active' ? '' : null }, [ '默认通知 (Active)' ]),
-						E('option', { 'value': 'critical', 'selected': bcfg.level === 'critical' ? '' : null }, [ '重要提醒 (Critical)' ]),
-						E('option', { 'value': 'passive', 'selected': bcfg.level === 'passive' ? '' : null }, [ '静默通知 (Passive)' ])
-					])
-				]),
-				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '通知提示音与分组' ]),
-					E('div', { 'style': 'display:flex;gap:8px;' }, [
-						E('select', { 'id': 'u60-bark-sound', 'class': 'cbi-input-select', 'style': 'flex:1;' }, [
-							E('option', { 'value': '', 'selected': !bcfg.sound ? '' : null }, [ '默认提示音' ]),
-							E('option', { 'value': 'bell', 'selected': bcfg.sound === 'bell' ? '' : null }, [ 'Bell' ]),
-							E('option', { 'value': 'glass', 'selected': bcfg.sound === 'glass' ? '' : null }, [ 'Glass' ]),
-							E('option', { 'value': 'calypso', 'selected': bcfg.sound === 'calypso' ? '' : null }, [ 'Calypso' ]),
-							E('option', { 'value': 'telegraph', 'selected': bcfg.sound === 'telegraph' ? '' : null }, [ 'Telegraph' ]),
-							E('option', { 'value': 'silence', 'selected': bcfg.sound === 'silence' ? '' : null }, [ '静音' ])
-						]),
+
+			// Channel selector pill bar
+			E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;' }, [
+				makeChanTabBtn('wecom', '企业微信机器人', !!(bcfg.wecom_enabled && bcfg.wecom_webhook)),
+				makeChanTabBtn('tg', 'Telegram (TG)', !!(bcfg.tg_enabled && bcfg.tg_bot_token && bcfg.tg_chat_id)),
+				makeChanTabBtn('webhook', '自定义 curl / 钉钉 / 飞书', !!(bcfg.webhook_enabled && bcfg.webhook_url)),
+				makeChanTabBtn('bark', 'iOS Bark', !!(bcfg.bark_enabled !== false && bcfg.device_key))
+			]),
+
+			// Pane 1: Enterprise WeChat (WeCom)
+			E('div', {
+				'id': 'u60-ch-pane-wecom',
+				'style': 'display:' + (initTab === 'wecom' ? 'block' : 'none') + ';padding:14px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(148,163,184,0.05);'
+			}, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;' }, [
+					E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;font-weight:700;cursor:pointer;' }, [
 						E('input', {
-							'id': 'u60-bark-group',
+							'id': 'u60-ch-wecom-en',
+							'type': 'checkbox',
+							'checked': bcfg.wecom_enabled ? '' : null,
+							'change': function() { self.syncChannelDots(); }
+						}),
+						'启用企业微信群机器人推送（同时支持个人微信插件接收）'
+					]),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button',
+						'style': 'padding:2px 12px;font-size:12px;',
+						'click': function() { runSingleChanTest('wecom', '企业微信'); }
+					}, [ '单独测试企业微信' ])
+				]),
+				E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '企业微信 Webhook 地址或 Key（支持直接粘贴完整链接、Key 或官方 curl 示例命令）' ]),
+				E('input', {
+					'id': 'u60-wecom-url',
+					'type': 'text',
+					'class': 'cbi-input-text',
+					'style': 'width:100%;font-family:monospace;',
+					'placeholder': 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
+					'value': bcfg.wecom_webhook || '',
+					'blur': function() { normalizeWecomInput(); self.syncChannelDots(); }
+				})
+			]),
+
+			// Pane 2: Telegram Bot (TG)
+			E('div', {
+				'id': 'u60-ch-pane-tg',
+				'style': 'display:' + (initTab === 'tg' ? 'block' : 'none') + ';padding:14px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(148,163,184,0.05);'
+			}, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;' }, [
+					E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;font-weight:700;cursor:pointer;' }, [
+						E('input', {
+							'id': 'u60-ch-tg-en',
+							'type': 'checkbox',
+							'checked': bcfg.tg_enabled ? '' : null,
+							'change': function() { self.syncChannelDots(); }
+						}),
+						'启用 Telegram 机器人推送（验证码支持在 TG 内一键点按复制）'
+					]),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button',
+						'style': 'padding:2px 12px;font-size:12px;',
+						'click': function() { runSingleChanTest('tg', 'Telegram'); }
+					}, [ '单独测试 TG' ])
+				]),
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;' }, [
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Bot Token（@BotFather 获取，或粘贴完整链接）' ]),
+						E('input', {
+							'id': 'u60-tg-token',
 							'type': 'text',
 							'class': 'cbi-input-text',
-							'style': 'width:125px;',
-							'placeholder': '分组名称',
-							'value': bcfg.group || 'U60Pro短信'
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': '123456789:ABCdefGHIjklMNOpqrSTUvwxYZ',
+							'value': bcfg.tg_bot_token || '',
+							'blur': function() { splitTgUrlIfPasted(); self.syncChannelDots(); }
+						})
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Chat ID（个人 ID 或群组 -100...，多个逗号分隔）' ]),
+						E('input', {
+							'id': 'u60-tg-chatid',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': '例如 123456789 或 -1001234567890',
+							'value': bcfg.tg_chat_id || '',
+							'blur': function() { splitTgUrlIfPasted(); self.syncChannelDots(); }
+						})
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'API 接口域名（默认官方，亦支持自建反代）' ]),
+						E('input', {
+							'id': 'u60-tg-api',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': 'https://api.telegram.org',
+							'value': bcfg.tg_api_base || 'https://api.telegram.org'
 						})
 					])
 				])
 			]),
+
+			// Pane 3: Custom curl / Webhook (DingTalk, Feishu, ServerChan, PushPlus, Generic)
+			E('div', {
+				'id': 'u60-ch-pane-webhook',
+				'style': 'display:' + (initTab === 'webhook' ? 'block' : 'none') + ';padding:14px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(148,163,184,0.05);'
+			}, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;' }, [
+					E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;font-weight:700;cursor:pointer;' }, [
+						E('input', {
+							'id': 'u60-ch-wh-en',
+							'type': 'checkbox',
+							'checked': bcfg.webhook_enabled ? '' : null,
+							'change': function() { self.syncChannelDots(); }
+						}),
+						'启用自定义 Webhook / 通用 curl 链接推送（原生兼容钉钉、飞书、Server酱、PushPlus、Gotify 等）'
+					]),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button',
+						'style': 'padding:2px 12px;font-size:12px;',
+						'click': function() { runSingleChanTest('webhook', '自定义 Webhook'); }
+					}, [ '单独测试此接口' ])
+				]),
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;margin-bottom:10px;' }, [
+					E('div', { 'style': 'grid-column:1 / -1;' }, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '请求 URL（支持直接粘贴完整 curl 命令自动解析；GET 链接内支持 {text} {title} {body} {code} {sender} {time}）' ]),
+						E('input', {
+							'id': 'u60-wh-url',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': '例如 https://open.feishu.cn/open-apis/bot/v2/hook/... 或粘贴 curl -X POST \'https://...\' -d \'...\'',
+							'value': bcfg.webhook_url || '',
+							'blur': function() { parseWebhookCurlInput(); self.syncChannelDots(); }
+						})
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '请求方法与 Content-Type' ]),
+						E('div', { 'style': 'display:flex;gap:8px;' }, [
+							E('select', { 'id': 'u60-wh-method', 'class': 'cbi-input-select', 'style': 'width:95px;' }, [
+								E('option', { 'value': 'POST', 'selected': (!bcfg.webhook_method || bcfg.webhook_method === 'POST') ? '' : null }, [ 'POST' ]),
+								E('option', { 'value': 'GET', 'selected': bcfg.webhook_method === 'GET' ? '' : null }, [ 'GET' ])
+							]),
+							E('select', { 'id': 'u60-wh-ctype', 'class': 'cbi-input-select', 'style': 'flex:1;' }, [
+								E('option', { 'value': 'application/json', 'selected': (!bcfg.webhook_content_type || bcfg.webhook_content_type === 'application/json') ? '' : null }, [ 'application/json' ]),
+								E('option', { 'value': 'application/x-www-form-urlencoded', 'selected': bcfg.webhook_content_type === 'application/x-www-form-urlencoded' ? '' : null }, [ 'form-urlencoded' ]),
+								E('option', { 'value': 'text/plain', 'selected': bcfg.webhook_content_type === 'text/plain' ? '' : null }, [ 'text/plain' ])
+							])
+						])
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '自定义请求头（可选，如 Authorization: Bearer xxx）' ]),
+						E('input', {
+							'id': 'u60-wh-headers',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': 'Authorization: Bearer your_token',
+							'value': bcfg.webhook_headers || ''
+						})
+					]),
+					E('div', { 'style': 'grid-column:1 / -1;' }, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '自定义请求体模板（留空则自动识别钉钉/飞书/企微/Server酱/PushPlus/标准 JSON；支持 {text} {title} {body} {code} {sender} {time}）' ]),
+						E('input', {
+							'id': 'u60-wh-body',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': '留空即可自动适配；自定义示例：{"msg_type":"text","content":{"text":"{text}"}}',
+							'value': bcfg.webhook_body || ''
+						})
+					])
+				])
+			]),
+
+			// Pane 4: iOS Bark
+			E('div', {
+				'id': 'u60-ch-pane-bark',
+				'style': 'display:' + (initTab === 'bark' ? 'block' : 'none') + ';padding:14px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(148,163,184,0.05);'
+			}, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;' }, [
+					E('label', { 'style': 'display:inline-flex;align-items:center;gap:7px;font-weight:700;cursor:pointer;' }, [
+						E('input', {
+							'id': 'u60-ch-bark-en',
+							'type': 'checkbox',
+							'checked': (bcfg.bark_enabled !== false) ? '' : null,
+							'change': function() { self.syncChannelDots(); }
+						}),
+						'启用 iOS Bark 原生通知推送'
+					]),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button',
+						'style': 'padding:2px 12px;font-size:12px;',
+						'click': function() { runSingleChanTest('bark', 'iOS Bark'); }
+					}, [ '单独测试 Bark' ])
+				]),
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;' }, [
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Bark Device Key（多设备以逗号分隔）' ]),
+						E('input', {
+							'id': 'u60-bark-key',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': '例如 AbCdEfGh123456 或 https://api.day.app/AbCd...',
+							'value': bcfg.device_key || '',
+							'blur': function() { splitBarkUrlIfPasted(); self.syncChannelDots(); }
+						})
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ 'Bark 服务器地址' ]),
+						E('input', {
+							'id': 'u60-bark-server',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'style': 'width:100%;font-family:monospace;',
+							'placeholder': 'https://api.day.app',
+							'value': bcfg.server || 'https://api.day.app'
+						})
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '通知提醒级别' ]),
+						E('select', { 'id': 'u60-bark-level', 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+							E('option', { 'value': 'timeSensitive', 'selected': (!bcfg.level || bcfg.level === 'timeSensitive') ? '' : null }, [ '时效性通知 (Time Sensitive)' ]),
+							E('option', { 'value': 'active', 'selected': bcfg.level === 'active' ? '' : null }, [ '默认通知 (Active)' ]),
+							E('option', { 'value': 'critical', 'selected': bcfg.level === 'critical' ? '' : null }, [ '重要提醒 (Critical)' ]),
+							E('option', { 'value': 'passive', 'selected': bcfg.level === 'passive' ? '' : null }, [ '静默通知 (Passive)' ])
+						])
+					]),
+					E('div', {}, [
+						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '通知提示音与分组标识' ]),
+						E('div', { 'style': 'display:flex;gap:8px;' }, [
+							E('select', { 'id': 'u60-bark-sound', 'class': 'cbi-input-select', 'style': 'flex:1;' }, [
+								E('option', { 'value': '', 'selected': !bcfg.sound ? '' : null }, [ '默认提示音' ]),
+								E('option', { 'value': 'bell', 'selected': bcfg.sound === 'bell' ? '' : null }, [ 'Bell' ]),
+								E('option', { 'value': 'glass', 'selected': bcfg.sound === 'glass' ? '' : null }, [ 'Glass' ]),
+								E('option', { 'value': 'calypso', 'selected': bcfg.sound === 'calypso' ? '' : null }, [ 'Calypso' ]),
+								E('option', { 'value': 'telegraph', 'selected': bcfg.sound === 'telegraph' ? '' : null }, [ 'Telegraph' ]),
+								E('option', { 'value': 'silence', 'selected': bcfg.sound === 'silence' ? '' : null }, [ '静音' ])
+							]),
+							E('input', {
+								'id': 'u60-bark-group',
+								'type': 'text',
+								'class': 'cbi-input-text',
+								'style': 'width:125px;',
+								'placeholder': '分组名称',
+								'value': bcfg.group || 'U60Pro短信'
+							})
+						])
+					])
+				])
+			]),
+
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;' }, [
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:16px;' }, [
 					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
 						E('input', { 'id': 'u60-bark-autocopy', 'type': 'checkbox', 'checked': bcfg.auto_copy_code !== false ? '' : null }),
-						'自动识别验证码并附带复制参数 (autoCopy)'
+						'自动识别提取验证码（Bark 自动复制 / TG 一键复制）'
 					]),
 					E('label', { 'style': 'font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [
 						E('input', { 'id': 'u60-bark-autoreadsms', 'type': 'checkbox', 'checked': bcfg.auto_read_sms ? '' : null }),
@@ -475,8 +931,8 @@ return view.extend({
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function() {
 							var form = self.collectBarkForm();
-							if (!form.device_key) {
-								ui.addNotification(null, E('p', '请先填写 Bark Device Key 或完整推送地址'), 'warning');
+							if (!self.hasFormAnyChannel(form)) {
+								ui.addNotification(null, E('p', '请先勾选并填写至少一个推送通道（企业微信 / Telegram / Webhook / Bark）'), 'warning');
 								return;
 							}
 							return fs.exec('/usr/sbin/u60-bark', [ 'test', JSON.stringify(form) ]).then(function(res) {
@@ -484,7 +940,7 @@ return view.extend({
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 								self.refreshBarkHist();
 								if (j.ok) {
-									toastInfo('测试通知已发送 (HTTP 200)');
+									toastInfo('测试通知已发送 (' + (j.channel || 'OK') + ')');
 								} else {
 									ui.addNotification(null, E('p', '测试通知发送失败：' + (j.message || j.error || res.stdout || '')), 'danger');
 								}
@@ -495,8 +951,8 @@ return view.extend({
 						'class': 'btn cbi-button cbi-button-save',
 						'click': function() {
 							var form = self.collectBarkForm();
-							if (form.enabled && !form.device_key) {
-								ui.addNotification(null, E('p', '启用自动转发前请先填写 Bark Device Key'), 'warning');
+							if (form.enabled && !self.hasFormAnyChannel(form)) {
+								ui.addNotification(null, E('p', '启用自动转发前，请先勾选并填写至少一个推送通道'), 'warning');
 								return;
 							}
 							return fs.exec('/usr/sbin/u60-bark', [ 'set', JSON.stringify(form) ]).then(function(res) {
@@ -504,7 +960,7 @@ return view.extend({
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 								self.refreshBarkHist();
 								if (j.ok) {
-									toastInfo(form.enabled ? 'Bark 推送配置已保存并启用' : 'Bark 推送配置已保存');
+									toastInfo(form.enabled ? ('消息推送配置已保存并启用 (' + (j.channel_label || '') + ')') : '消息推送配置已保存');
 								} else {
 									ui.addNotification(null, E('p', '保存失败：' + (j.error || res.stdout || '')), 'danger');
 								}
