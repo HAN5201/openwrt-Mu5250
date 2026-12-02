@@ -96,16 +96,12 @@ enslave_usb_netdevs() {
 	[ -d /sys/class/net/br-lan ] || return 0
 	[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && return 0
 	ip link set dev br-lan up 2>/dev/null || :
-	_dyn_ifs=""
-	for _ifp in "$G1"/functions/*/ifname; do
-		[ -f "$_ifp" ] || continue
-		_ifv="$(cat "$_ifp" 2>/dev/null || :)"
-		case "$_ifv" in
-			""|*"("*|*" "*) ;;
-			*) _dyn_ifs="$_dyn_ifs $_ifv" ;;
-		esac
-	done
-	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 $_dyn_ifs; do
+	_act_if="$(cat "$G1/configs/c.1/f1/ifname" 2>/dev/null || :)"
+	case "$_act_if" in
+		""|*"("*|*" "*) _cand_ifs="usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0" ;;
+		*)              _cand_ifs="$_act_if" ;;
+	esac
+	for uif in $_cand_ifs; do
 		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
 		case "$uif" in
 			usb*)
@@ -319,6 +315,11 @@ i=1
 for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 	case "$element" in
 		*rndis*)
+			rmdir functions/ncm.0 functions/ecm.ecm 2>/dev/null || :
+			_rif="$(cat functions/rndis.rndis/ifname 2>/dev/null || :)"
+			if [ -d functions/rndis.rndis ] && { [ "$(cat functions/rndis.rndis/qmult 2>/dev/null || :)" != "20" ] || { [ -n "$_rif" ] && [ ! -d "/sys/class/net/$_rif" ]; }; }; then
+				rmdir functions/rndis.rndis 2>/dev/null || :
+			fi
 			[ -d functions/rndis.rndis ] || mkdir -p functions/rndis.rndis 2>/dev/null || :
 			echo 0xef > bDeviceClass 2>/dev/null || :
 			echo 0x02 > bDeviceSubClass 2>/dev/null || :
@@ -339,7 +340,9 @@ for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 			link_os_desc=1
 			;;
 		*ncm*)
-			if [ -d functions/ncm.0 ] && [ "$(cat functions/ncm.0/qmult 2>/dev/null || :)" != "32" ]; then
+			rmdir functions/ecm.ecm functions/rndis.rndis 2>/dev/null || :
+			_nif="$(cat functions/ncm.0/ifname 2>/dev/null || :)"
+			if [ -d functions/ncm.0 ] && { [ "$(cat functions/ncm.0/qmult 2>/dev/null || :)" != "32" ] || { [ -n "$_nif" ] && [ ! -d "/sys/class/net/$_nif" ]; }; }; then
 				rmdir functions/ncm.0 2>/dev/null || :
 			fi
 			[ -d functions/ncm.0 ] || mkdir -p functions/ncm.0 2>/dev/null || :
@@ -359,6 +362,11 @@ for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 			link_os_desc=1
 			;;
 		*ecm*)
+			rmdir functions/ncm.0 functions/rndis.rndis 2>/dev/null || :
+			_eif="$(cat functions/ecm.ecm/ifname 2>/dev/null || :)"
+			if [ -d functions/ecm.ecm ] && { [ "$(cat functions/ecm.ecm/qmult 2>/dev/null || :)" != "20" ] || { [ -n "$_eif" ] && [ ! -d "/sys/class/net/$_eif" ]; }; }; then
+				rmdir functions/ecm.ecm 2>/dev/null || :
+			fi
 			[ -d functions/ecm.ecm ] || mkdir -p functions/ecm.ecm 2>/dev/null || :
 			echo 0x02 > bDeviceClass 2>/dev/null || :
 			echo 0x00 > bDeviceSubClass 2>/dev/null || :

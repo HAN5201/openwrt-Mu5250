@@ -359,6 +359,8 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 				usb*|ecm0|rndis0)
 					[ -f /dev/.u60-usb-bind.lock ] && continue
 					[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
+					_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+					case "$_act_uif" in ""|*"("*|*" "*) ;; *) [ "$_bp" = "$_act_uif" ] || continue ;; esac
 					case "$(readlink "/sys/class/net/$_bp" 2>/dev/null || :)" in *xhci*) continue ;; esac
 					;;
 			esac
@@ -387,6 +389,8 @@ else
 			usb*|ecm0|rndis0)
 				[ -f /dev/.u60-usb-bind.lock ] && continue
 				[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && continue
+				_act_uif="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null || :)"
+				case "$_act_uif" in ""|*"("*|*" "*) ;; *) [ "$_bp" = "$_act_uif" ] || continue ;; esac
 				case "$(readlink "/sys/class/net/$_bp" 2>/dev/null || :)" in *xhci*) continue ;; esac
 				;;
 		esac

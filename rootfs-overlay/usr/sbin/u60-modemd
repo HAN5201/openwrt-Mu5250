@@ -1393,8 +1393,23 @@ function ensure_usb_lan_bridged() {
 	let w2_mac = lc(read_first('/sys/class/net/wlan2/address', ''));
 	let has_ecm0 = netdev_present('ecm0');
 
-	for (let uif in USB_GADGET_NETDEVS) {
+	// Strictly scope bridging & brport recovery to the single active ConfigFS f1 interface!
+	// Touching an unbound gadget's stale usbX causes -ENOENT on brport and infinite 5s UDC pulses.
+	let act_uif = read_first('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname', '');
+	let has_act = (act_uif != '' && index(act_uif, '(') < 0 && index(act_uif, ' ') < 0);
+	let target_ifs = has_act ? [act_uif] : USB_GADGET_NETDEVS;
+	if (has_act) {
+		for (let old_if in USB_GADGET_NETDEVS) {
+			if (old_if != act_uif) {
+				delete g_usb_had_brport[old_if];
+				delete g_usb_dangling_ok[old_if];
+			}
+		}
+	}
+
+	for (let uif in target_ifs) {
 		if (!netdev_present(uif)) {
+			delete g_usb_had_brport[uif];
 			delete g_usb_dangling_ok[uif];
 			continue;
 		}
@@ -1433,10 +1448,15 @@ function ensure_usb_lan_bridged() {
 			if (!in_br) {
 				lost_brport = !!g_usb_had_brport[uif];
 				system(`ip link set dev ${uif} master br-lan >/dev/null 2>&1`);
-				in_br = (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
+				in_br = sysfs_ok ? fs.access(`/sys/class/net/${uif}/brport`)
+				                 : (fs.readlink(`/sys/class/net/br-lan/brif/${uif}`) != null);
 			}
-			if (in_br)
+			if (in_br) {
 				g_usb_had_brport[uif] = true;
+				lost_brport = false;
+			} else {
+				delete g_usb_had_brport[uif];
+			}
 		}
 		if (!is_up) {
 			system(`ip link set dev ${uif} up >/dev/null 2>&1`);
@@ -1445,9 +1465,10 @@ function ensure_usb_lan_bridged() {
 		if (!sysfs_ok && in_br && is_up)
 			g_usb_dangling_ok[uif] = true;
 
-		if (lost_brport && (substr(uif, 0, 3) == 'usb' || uif == 'ncm0' || uif == 'ecm0' || uif == 'rndis0') &&
+		if (lost_brport && (time() - g_usb_rebind_last_s) >= 60 &&
 		    !is_usb_bind_locked() &&
 		    read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
+			g_usb_rebind_last_s = time();
 			delete g_usb_dangling_ok[uif];
 			system(`(echo $$ > /dev/.u60-usb-bind.lock; trap 'rm -f /dev/.u60-usb-bind.lock' EXIT; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; ip link set dev ${uif} master br-lan up 2>/dev/null) </dev/null >/dev/null 2>&1 &`);
 		}
