@@ -140,7 +140,7 @@ return view.extend({
 				var rateStr = c.wired
 					? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + c.rate_mbps + ' Mbps'))
 					: (c.tx_mbps + ' / ' + c.rx_mbps + ' Mbps');
-				var usbLbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-ECM');
+				var usbLbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-NCM');
 				cliTbl.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, [ c.hostname || (c.wired ? (usbLbl + ' 终端') : '无线终端') ]),
 					E('td', { 'class': 'td' }, [ c.ip || '--' ]),

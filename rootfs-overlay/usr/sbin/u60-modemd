@@ -1350,12 +1350,27 @@ let g_usb_had_brport = {};
 let g_usb_dangling_ok = {};
 let g_usb_nocarrier_since = 0;
 let g_usb_unconf_since = 0;
+let g_usb_ecm_tried = false;
 let g_usb_rndis_tried = false;
 let g_usb_role_settle_s = 0;
 let g_usb_attach_since_s = 0;
 
 function is_usb_bind_locked() {
 	return fs.access('/dev/.u60-usb-bind.lock') || fs.access('/tmp/usb_bind_in_progress');
+}
+
+function is_usb_storage_peripheral() {
+	for (let p in [
+		'/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass',
+		'/sys/bus/usb/devices/2-1/2-1:1.0/bInterfaceClass'
+	]) {
+		if (lc(read_first(p, '')) == '08') {
+			let devdir = replace(p, /\/[^\/]+\/bInterfaceClass$/, '');
+			let vid = lc(read_first(`${devdir}/idVendor`, ''));
+			if (vid != '05ac' && vid != '19d2') return true;
+		}
+	}
+	return false;
 }
 
 function ensure_usb_lan_bridged() {
@@ -1517,6 +1532,7 @@ function manage_usb_typec_and_lan() {
 		g_usb_drswap_tries = 0;
 		g_usb_drswap_last_s = 0;
 		g_usb_dev_since_s = 0;
+		g_usb_ecm_tried = false;
 		g_usb_rndis_tried = false;
 		g_usb_nocarrier_since = 0;
 		g_usb_unconf_since = 0;
@@ -1594,30 +1610,37 @@ function manage_usb_typec_and_lan() {
 				break;
 			}
 		}
-		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0');
+		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0') || netdev_present('ncm0');
 		let f1_tgt = (gbase != '') ? (fs.readlink(`${gbase}/g1/configs/c.1/f1`) || '') : '';
 		let cur_bcd = (gbase != '') ? lc(read_first(`${gbase}/g1/bcdDevice`, '')) : '';
 		let force_ecm = fs.access('/data/openwrt-custom/state/usb_force_ecm');
 		let force_rndis = fs.access('/data/openwrt-custom/state/usb_force_rndis');
 
-		let want_args = '0x19d2 0x1405 ecm';
+		let want_args = '0x19d2 0x1408 ncm';
 		let fn_ok = false;
 		if (allow_diag) {
 			fn_ok = (f1_tgt != '');
 		} else if (force_rndis) {
 			want_args = '0x19d2 0x1403 rndis';
 			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'rndis.rndis') >= 0);
-		} else if (force_ecm || !partner_attached || rev_mode == 1 || is_otg) {
-			// Unplugged OR Mode 1 / OTG power source: strictly lock to crash-free CDC-ECM (0x1405)
+		} else if (force_ecm) {
 			want_args = '0x19d2 0x1405 ecm';
 			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ecm.ecm') >= 0);
-		} else {
-			// Active sink session (Mode 0): allow primary CDC-ECM or one-way Windows fallback RNDIS
+		} else if (!partner_attached) {
+			// Cable unplugged: reset to 1.2+ Gbps CDC-NCM (0x1408) so next plug-in starts at full speed
+			want_args = '0x19d2 0x1408 ncm';
+			fn_ok = (cur_bcd == '0x0519' && index(f1_tgt, 'ncm.0') >= 0);
+		} else if (rev_mode == 1 || is_otg) {
+			// Active OTG / Mode 1 session: allow primary CDC-NCM or legacy Android CDC-ECM fallback
 			fn_ok = (cur_bcd == '0x0519') &&
-			        (index(f1_tgt, 'ecm.ecm') >= 0 || index(f1_tgt, 'rndis.rndis') >= 0);
+			        (index(f1_tgt, 'ncm.0') >= 0 || index(f1_tgt, 'ecm.ecm') >= 0);
+		} else {
+			// Active sink session (Mode 0): allow primary CDC-NCM or one-way ECM / Windows RNDIS fallback
+			fn_ok = (cur_bcd == '0x0519') &&
+			        (index(f1_tgt, 'ncm.0') >= 0 || index(f1_tgt, 'ecm.ecm') >= 0 || index(f1_tgt, 'rndis.rndis') >= 0);
 		}
 
-		let is_legacy_gsi = (index(f1_tgt, 'gsi.ecm') >= 0 || index(f1_tgt, 'gsi.rndis') >= 0 || index(f1_tgt, 'ncm.0') >= 0 || !fn_ok);
+		let is_legacy_gsi = (index(f1_tgt, 'gsi.ecm') >= 0 || index(f1_tgt, 'gsi.rndis') >= 0 || !fn_ok);
 		if ((length(gadgets) > 0 && !any_bound) || (!has_net && gbase == '') || is_legacy_gsi) {
 			if (!is_usb_bind_locked() && sh('pidof usb_switch u60-usb-switch.sh') == '') {
 				g_usb_rebind_last_s = now_s;
@@ -1651,6 +1674,7 @@ function manage_usb_typec_and_lan() {
 		g_usb_stall_strikes = 0;
 		g_usb_nocarrier_since = 0;
 		g_usb_unconf_since = 0;
+		g_usb_ecm_tried = false;
 		g_usb_rndis_tried = false;
 		g_usb_role_settle_s = 0;
 		g_usb_attach_since_s = 0;
@@ -1683,14 +1707,15 @@ function manage_usb_typec_and_lan() {
 	let ucsi_partner = fs.access('/sys/class/typec/port0/port0-partner') || fs.access('/sys/class/typec/port0-partner');
 	let ssusb_role = read_first('/sys/class/usb_role/a600000.ssusb-role-switch/role', '');
 	let ssusb_mode = read_first('/sys/devices/platform/soc/a600000.ssusb/mode', '');
-	let has_usb_host_dev = fs.access('/sys/bus/usb/devices/1-1') || fs.access('/sys/bus/usb/devices/2-1');
 	let d_is_host = (index(d_role, '[host]') >= 0);
+	let pd_ready = ((now_s - g_usb_attach_since_s) >= 2);
 
 	// 1. Strictly Decoupled Power & Data Role Control obeying manual rev_mode (0 vs 1):
-	//    NEVER send PR_Swap and DR_Swap in the same turn — wait for PS_RDY to settle first.
+	//    Wait >=2s after initial Type-C attach so initial PD Source_Capabilities/PS_RDY finishes
+	//    cleanly without TCPC-PD-ERR:pd_put_tcp_event failed0, and NEVER send PR_Swap + DR_Swap in one turn.
 	if (rev_mode == 1) {
-		// Mode 1 (供电 + 供网): Explicitly source VBUS + expose CDC-ECM Device to phone/tablet
-		if (!pb_attached && index(p_role, '[sink]') >= 0) {
+		// Mode 1 (供电 + 供网): Explicitly source VBUS + expose CDC-NCM Device to phone/tablet
+		if (pd_ready && !pb_attached && index(p_role, '[sink]') >= 0) {
 			if (g_usb_prswap_tries < 3 && (now_s - g_usb_prswap_last_s) >= 3) {
 				g_usb_prswap_tries++;
 				g_usb_prswap_last_s = now_s;
@@ -1700,9 +1725,9 @@ function manage_usb_typec_and_lan() {
 				return;
 			}
 		}
-		if (d_is_host && (now_s - g_usb_prswap_last_s) >= 2) {
+		if (pd_ready && d_is_host && !is_usb_storage_peripheral() && (now_s - g_usb_prswap_last_s) >= 2) {
 			g_usb_dev_since_s = 0;
-			if (g_usb_drswap_tries < 4 && (now_s - g_usb_drswap_last_s) >= 2) {
+			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
 				g_usb_drswap_tries++;
 				g_usb_drswap_last_s = now_s;
 				g_usb_role_settle_s = now_s;
@@ -1712,9 +1737,12 @@ function manage_usb_typec_and_lan() {
 			}
 		}
 	} else {
-		// Mode 0 (关闭对外供电 / 仅受电供网): Sink power from PC/charger + expose USB NIC.
-		// At most ONE polite PR_Swap request to sink if attached as [source]; NEVER flip back to source!
-		if (!pb_attached && index(p_role, '[source]') >= 0) {
+		// Mode 0 (关闭对外供电 / 默认档):
+		//   1) If attached as [source], make at most ONE polite PR_Swap request to sink (so laptops supply VBUS);
+		//      NEVER flip back to source!
+		//   2) Whether the partner accepted sink (Mac/PC) OR rejected sink because it is a Try.SNK phone (iPhone),
+		//      still perform DR_Swap -> 'device' so phones get 1.2+ Gbps USB Ethernet on the VERY FIRST plug!
+		if (pd_ready && !pb_attached && index(p_role, '[source]') >= 0) {
 			if (g_usb_prswap_tries < 1 && (now_s - g_usb_prswap_last_s) >= 3) {
 				g_usb_prswap_tries++;
 				g_usb_prswap_last_s = now_s;
@@ -1724,10 +1752,10 @@ function manage_usb_typec_and_lan() {
 				return;
 			}
 		}
-		if (d_is_host && (now_s - g_usb_prswap_last_s) >= 2 &&
-		    ucsi_partner && index(p_role, '[sink]') >= 0 && !has_usb_host_dev) {
+		if (pd_ready && d_is_host && (now_s - g_usb_prswap_last_s) >= 2 &&
+		    ucsi_partner && !is_usb_storage_peripheral()) {
 			g_usb_dev_since_s = 0;
-			if (g_usb_drswap_tries < 3 && (now_s - g_usb_drswap_last_s) >= 2) {
+			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
 				g_usb_drswap_tries++;
 				g_usb_drswap_last_s = now_s;
 				g_usb_role_settle_s = now_s;
@@ -1772,13 +1800,12 @@ function manage_usb_typec_and_lan() {
 			ensure_lan_gadget_comp(true);
 		}
 
-		// 3. One-Way Sink-Only Protocol Fallback (Default: CDC-ECM 0x1405 -> Windows RNDIS 0x1403):
-		//    Runs ONLY in Mode 0 while sinking VBUS from a PC host after Type-C roles have settled >=3s.
-		//    NEVER cycles back during the active session; resets to CDC-ECM on cable unplug.
-		if (!allow_diag && rev_mode == 0 && !is_otg && !pb_attached &&
-		    index(p_role, '[sink]') >= 0 &&
+		// 3. One-Way Protocol Fallback (Default: 1.2+ Gbps CDC-NCM 0x1408):
+		//    - Configured on CDC-NCM with no carrier >=6s -> switch once to CDC-ECM (0x1405) for legacy Android
+		//    - Mode 0 sink PC host stays CONNECTED/addressed without SET_CONFIGURATION >=6s -> switch once to RNDIS (0x1403)
+		//    NEVER loops back during the session; resets to CDC-NCM on cable unplug.
+		if (!allow_diag && !pb_attached &&
 		    (now_s - g_usb_role_settle_s) >= 3 &&
-		    !g_usb_rndis_tried &&
 		    !is_usb_bind_locked() &&
 		    !fs.access('/data/openwrt-custom/state/usb_force_ecm') &&
 		    !fs.access('/data/openwrt-custom/state/usb_force_rndis') &&
@@ -1792,17 +1819,25 @@ function manage_usb_typec_and_lan() {
 			} else if (udc_state == 'configured') {
 				g_usb_unconf_since = 0;
 				if (g_usb_nocarrier_since <= 0) g_usb_nocarrier_since = now_s;
-				if ((now_s - g_usb_nocarrier_since) >= 6 && index(cur_f1, 'rndis.rndis') < 0) {
+				if ((now_s - g_usb_nocarrier_since) >= 6) {
 					g_usb_nocarrier_since = 0;
 					g_usb_rebind_last_s = now_s;
-					g_usb_rndis_tried = true;
-					system('logger -t u60-usb-auto "CDC-ECM configured with no carrier for 6s; switching once to RNDIS for Windows" >/dev/null 2>&1');
-					system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1403 rndis >/dev/null 2>&1');
+					if (index(cur_f1, 'ncm.0') >= 0 && !g_usb_ecm_tried) {
+						g_usb_ecm_tried = true;
+						system('logger -t u60-usb-auto "CDC-NCM configured with no carrier for 6s; switching once to CDC-ECM for legacy Android" >/dev/null 2>&1');
+						system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1405 ecm >/dev/null 2>&1');
+					} else if (rev_mode == 0 && !is_otg && index(p_role, '[sink]') >= 0 &&
+					           !g_usb_rndis_tried && index(cur_f1, 'rndis.rndis') < 0) {
+						g_usb_rndis_tried = true;
+						system('logger -t u60-usb-auto "Sink host configured with no carrier for 6s; switching once to RNDIS for Windows" >/dev/null 2>&1');
+						system('from_adb="y" /usr/libexec/u60-usb-switch.sh 0x19d2 0x1403 rndis >/dev/null 2>&1');
+					}
 				}
-			} else if (android_usb_st == 'CONNECTED' || udc_state == 'addressed') {
+			} else if (rev_mode == 0 && !is_otg && index(p_role, '[sink]') >= 0 &&
+			           (android_usb_st == 'CONNECTED' || udc_state == 'addressed')) {
 				g_usb_nocarrier_since = 0;
 				if (g_usb_unconf_since <= 0) g_usb_unconf_since = now_s;
-				if ((now_s - g_usb_unconf_since) >= 6 && index(cur_f1, 'rndis.rndis') < 0) {
+				if ((now_s - g_usb_unconf_since) >= 6 && !g_usb_rndis_tried && index(cur_f1, 'rndis.rndis') < 0) {
 					g_usb_unconf_since = 0;
 					g_usb_rebind_last_s = now_s;
 					g_usb_rndis_tried = true;

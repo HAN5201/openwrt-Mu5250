@@ -2156,7 +2156,7 @@ static int build_cover_notifs(const u60_state_t *s, ui_nav_t *nv,
             snprintf(it->title, sizeof(it->title), "%s",
                      cl->hostname[0] ? cl->hostname : (cl->wired ? "有线终端" : "无线终端"));
             if (cl->wired) {
-                const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-ECM";
+                const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
                 snprintf(it->line1, sizeof(it->line1), "%s · 在线终端 %d 台", ub, s->client_n);
                 if (dl_mbps > 0)
                     snprintf(it->line2, sizeof(it->line2), "IP %s · ↓ %d Mbps", cl->ip, dl_mbps);
@@ -2811,7 +2811,7 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
     gfx_val_unit(g, 176, 309, v1, 26, th->txt_main, 4, "台", 12, th->txt_muted, ALIGN_LEFT);
     if (s->client_n > 0) {
         int wired_n = 0, wl_n = 0;
-        const char *wired_proto = "USB-CDC-ECM";
+        const char *wired_proto = "USB-CDC-NCM";
         for (int i = 0; i < s->client_n; i++) {
             if (s->clients[i].wired) {
                 if (wired_n == 0 && s->clients[i].band[0] && strcmp(s->clients[i].band, "有线") != 0)
@@ -3081,7 +3081,7 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
                     FONT_UI, 14, 132);
         gfx_text_vcenter(g, FONT_UI, 14, 64, 323, hfit, th->txt_main, 255, ALIGN_LEFT);
         if (cl->wired) {
-            const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-ECM";
+            const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
             snprintf(buf, sizeof(buf), "%s · %s", ub, cl->ip);
         } else {
             snprintf(buf, sizeof(buf), "%s %d dBm · %s",
@@ -4459,7 +4459,7 @@ static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
             gfx_icon_phone(g, 32, y + 32, RGB(147, 197, 253));
         }
 
-        const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-ECM";
+        const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
         const char *hn = cl->hostname[0] ? cl->hostname : (cl->wired ? ub : "无线终端");
         utf8_fit_px(hfit, sizeof(hfit), hn, FONT_UI, 13, 138);
         gfx_text_vcenter(g, FONT_UI, 13, 54, y + 21, hfit, th->txt_main, 255, ALIGN_LEFT);

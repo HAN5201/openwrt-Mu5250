@@ -993,7 +993,7 @@ function get_live_status() {
 	let usb_ports = {};
 	let usb_if_proto = {};
 	let f1_lnk = fs.readlink('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1') || '';
-	let active_usb_proto = 'USB-CDC-ECM';
+	let active_usb_proto = 'USB-CDC-NCM';
 	if (index(f1_lnk, 'rndis') >= 0) active_usb_proto = 'USB-RNDIS';
 	else if (index(f1_lnk, 'ecm') >= 0) active_usb_proto = 'USB-CDC-ECM';
 	else if (index(f1_lnk, 'ncm') >= 0) active_usb_proto = 'USB-CDC-NCM';

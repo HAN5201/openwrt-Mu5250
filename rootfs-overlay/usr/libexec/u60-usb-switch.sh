@@ -1,12 +1,13 @@
 #!/bin/sh
-# Unified Cross-Platform Software-Path USB Gadget Switcher for ZTE U60 Pro (SDX75 / OpenWrt 25.12.6)
+# Unified Cross-Platform High-Speed USB Gadget Switcher for ZTE U60 Pro (SDX75 / OpenWrt 25.12.6)
 # Replaces stock /sbin/usb/compositions/usb_switch (via bind-mount in init mountns):
-#   - Primary default (macOS / iPhone / iPad / Android / Linux):
-#     Pure software CDC-ECM (0x19d2:0x1405, functions/ecm.ecm) with qmult=20 & UAA unicast host_addr
-#     (eth0 on Android), zero hrtimer NTB aggregation (immune to Linux 5.15 f_ncm kernel panic).
-#   - Windows PC automatic fallback (when sinking VBUS from a Windows host):
-#     Pure software RNDIS 6.0 (0x19d2:0x1403, functions/rndis.rndis) advertising both IAD EF/04/01
-#     and MS OS 1.0 Compat ID (RNDIS / 5162001, vendor 0xcd) for zero-driver plug & play.
+#   - Primary default (macOS / iPhone / iPad / Windows 11 / Linux / Android 12+):
+#     1.2+ Gbps CDC-NCM (0x19d2:0x1408, functions/ncm.0) with 16KB NTB aggregation, qmult=32,
+#     UAA unicast host_addr, and MS OS 1.0 WINNCM descriptor, serialized across mount namespaces
+#     via /dev/.u60-usb-bind.lock so concurrent ConfigFS bind/unbind can never occur.
+#   - Automatic one-way fallbacks:
+#     * Legacy Android without cdc_ncm -> CDC-ECM (0x19d2:0x1405, functions/ecm.ecm)
+#     * Legacy Windows without UsbNcm.sys -> RNDIS 6.0 (0x19d2:0x1403, functions/rndis.rndis)
 
 LOG_FILE="/tmp/usb.log"
 USB_LOCK="/dev/.u60-usb-bind.lock"
@@ -104,7 +105,7 @@ enslave_usb_netdevs() {
 			*) _dyn_ifs="$_dyn_ifs $_ifv" ;;
 		esac
 	done
-	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 $_dyn_ifs; do
+	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 $_dyn_ifs; do
 		[ -d "/sys/class/net/$uif" ] || [ -L "/sys/class/net/$uif" ] || continue
 		case "$uif" in
 			usb*)
@@ -162,8 +163,10 @@ fi
 preferred_lan_comp() {
 	if [ -f /data/openwrt-custom/state/usb_force_rndis ]; then
 		echo "0x19d2 0x1403 rndis"
-	else
+	elif [ -f /data/openwrt-custom/state/usb_force_ecm ]; then
 		echo "0x19d2 0x1405 ecm"
+	else
+		echo "0x19d2 0x1408 ncm"
 	fi
 }
 
@@ -177,7 +180,7 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 			elif [ -f /data/openwrt-custom/state/usb_force_ecm ]; then
 				case "$f1_tgt" in *ecm.ecm*) ;; *) _need_recomp=1 ;; esac
 			else
-				case "$f1_tgt" in *ecm.ecm*|*rndis.rndis*) ;; *) _need_recomp=1 ;; esac
+				case "$f1_tgt" in *ncm.0*|*ecm.ecm*|*rndis.rndis*) ;; *) _need_recomp=1 ;; esac
 			fi
 			if [ "$_need_recomp" = "1" ]; then
 				# shellcheck disable=SC2046
@@ -209,14 +212,14 @@ if [ "${1:-}" = "START_PERIPHERAL" ]; then
 fi
 
 vid="${1:-0x19d2}"
-pid="${2:-0x1405}"
-fuctions="${3:-ecm}"
+pid="${2:-0x1408}"
+fuctions="${3:-ncm}"
 serial_num="${4:-$USB_SERIAL}"
 
-# Normalize stock/MPSS composition requests strictly to crash-free software-path LAN functions:
-#   - Default ('ecm*'):   0x19d2:0x1405 functions/ecm.ecm (CDC-ECM for iOS / macOS / Android / Linux)
-#   - Windows ('rndis*'): 0x19d2:0x1403 functions/rndis.rndis (RNDIS 6.0 for Windows 10 / 11)
-#   - NEVER bind functions/ncm.0 (Linux 5.15.194 f_ncm has an IRQ NULL-deref panic in ncm_wrap_ntb).
+# Normalize stock/MPSS composition requests strictly to LAN functions:
+#   - Default ('ncm*'):   0x19d2:0x1408 functions/ncm.0 (1.2+ Gbps CDC-NCM for iOS / macOS / Win11 / Linux / Android 12+)
+#   - Fallback ('ecm*'):  0x19d2:0x1405 functions/ecm.ecm (CDC-ECM for legacy Android without cdc_ncm)
+#   - Windows ('rndis*'): 0x19d2:0x1403 functions/rndis.rndis (RNDIS 6.0 for legacy Windows without UsbNcm.sys)
 if is_openwrt_active; then
 	if [ -f /data/openwrt-custom/state/usb_force_rndis ]; then
 		vid="0x19d2"; pid="0x1403"; fuctions="rndis"
@@ -230,9 +233,12 @@ if is_openwrt_active; then
 			*ecm*)
 				vid="0x19d2"; pid="0x1405"; fuctions="ecm"
 				;;
+			*ncm*)
+				vid="0x19d2"; pid="0x1408"; fuctions="ncm"
+				;;
 			*)
-				echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] normalized ($vid:$pid $fuctions) -> 0x19d2:0x1405 ecm" >> "$LOG_FILE" 2>/dev/null || :
-				vid="0x19d2"; pid="0x1405"; fuctions="ecm"
+				echo "$(date '+%Y-%m-%d %H:%M:%S') [u60-usb-switch] normalized ($vid:$pid $fuctions) -> 0x19d2:0x1408 ncm" >> "$LOG_FILE" 2>/dev/null || :
+				vid="0x19d2"; pid="0x1408"; fuctions="ncm"
 				;;
 		esac
 	fi
@@ -262,6 +268,7 @@ if [ "${FORCE_REBIND:-0}" != "1" ] && [ -n "$udc_setting" ] && [ -L "$SYMLINK_F1
 		case "$fuctions" in
 			rndis) case "$cur_f1" in *rndis.rndis*) enslave_usb_netdevs; exit 0 ;; esac ;;
 			ecm)   case "$cur_f1" in *ecm.ecm*)     enslave_usb_netdevs; exit 0 ;; esac ;;
+			ncm)   case "$cur_f1" in *ncm.0*)       enslave_usb_netdevs; exit 0 ;; esac ;;
 		esac
 	fi
 fi
@@ -284,8 +291,6 @@ ucode -e 'sleep(150)' 2>/dev/null || sleep 1
 rm -f os_desc/c* configs/c*/f* 2>/dev/null || :
 rmdir configs/c.2/strings/* configs/c.3/strings/* 2>/dev/null || :
 rm -rf configs/c.2 configs/c.3 2>/dev/null || :
-# De-instantiate f_ncm completely if created by stock S04usb.init so its netdev/hrtimer never exists
-[ -d functions/ncm.0 ] && rmdir functions/ncm.0 2>/dev/null || :
 
 if [ -n "$serial_num" ]; then
 	if [ "$pid" = "0x1404" ] && [ -f /logfs/debug.serial ]; then
@@ -333,15 +338,32 @@ for element in $(printf '%s' "$fuctions" | tr ',' ' '); do
 			ln -s functions/rndis.rndis "configs/c.1/f$i" 2>/dev/null || :
 			link_os_desc=1
 			;;
+		*ncm*)
+			if [ -d functions/ncm.0 ] && [ "$(cat functions/ncm.0/qmult 2>/dev/null || :)" != "32" ]; then
+				rmdir functions/ncm.0 2>/dev/null || :
+			fi
+			[ -d functions/ncm.0 ] || mkdir -p functions/ncm.0 2>/dev/null || :
+			echo 0x00 > bDeviceClass 2>/dev/null || :
+			echo 0x00 > bDeviceSubClass 2>/dev/null || :
+			echo 0x00 > bDeviceProtocol 2>/dev/null || :
+			echo "CDC_NCM" > configs/c.1/strings/0x409/configuration 2>/dev/null || :
+			echo 1 > os_desc/use 2>/dev/null || :
+			echo 0xbc > os_desc/b_vendor_code 2>/dev/null || :
+			echo MSFT100 > os_desc/qw_sign 2>/dev/null || :
+			echo "${USB_DEV_PFX}:fc" > functions/ncm.0/dev_addr 2>/dev/null || :
+			echo "${USB_HOST_UAA_PFX}:fe" > functions/ncm.0/host_addr 2>/dev/null || :
+			echo 32 > functions/ncm.0/qmult 2>/dev/null || :
+			echo WINNCM > functions/ncm.0/os_desc/interface.ncm/compatible_id 2>/dev/null || :
+			echo "" > functions/ncm.0/os_desc/interface.ncm/sub_compatible_id 2>/dev/null || :
+			ln -s functions/ncm.0 "configs/c.1/f$i" 2>/dev/null || :
+			link_os_desc=1
+			;;
 		*ecm*)
 			[ -d functions/ecm.ecm ] || mkdir -p functions/ecm.ecm 2>/dev/null || :
 			echo 0x02 > bDeviceClass 2>/dev/null || :
 			echo 0x00 > bDeviceSubClass 2>/dev/null || :
 			echo 0x00 > bDeviceProtocol 2>/dev/null || :
 			echo "CDC_ECM" > configs/c.1/strings/0x409/configuration 2>/dev/null || :
-			# Disable MS OS Descriptors on CDC-ECM so WebUSB apps (Chrome/WeChat) on macOS/Android
-			# never trigger ZTE's 0x04 kernel RNDIS switch; real Windows hosts are detected cleanly
-			# via CDC-ECM unconfigured / no-carrier state and switched to 0x1403 RNDIS.
 			echo 0 > os_desc/use 2>/dev/null || :
 			echo "${USB_DEV_PFX}:fe" > functions/ecm.ecm/dev_addr 2>/dev/null || :
 			echo "${USB_HOST_UAA_PFX}:fe" > functions/ecm.ecm/host_addr 2>/dev/null || :

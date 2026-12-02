@@ -245,6 +245,7 @@ if [ -f /sys/class/android_usb/android0/usb_op ] && [ ! -f /tmp/u60-allow-diag-u
 fi
 
 ensure_openwrt_usb_gadget() {
+	[ -d /sys/kernel/config/usb_gadget/g1/functions ] && mkdir -p /sys/kernel/config/usb_gadget/g1/functions/ncm.0 2>/dev/null || :
 	_f1_tgt="$(readlink /sys/kernel/config/usb_gadget/g1/configs/c.1/f1 2>/dev/null || :)"
 	_udc_cur="$(cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null || :)"
 	_need_usb=0
@@ -255,8 +256,8 @@ ensure_openwrt_usb_gadget() {
 		case "$_f1_tgt" in *ecm.ecm*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
 		_want_vid="0x19d2"; _want_pid="0x1405"; _want_fn="ecm"
 	else
-		case "$_f1_tgt" in *ecm.ecm*|*rndis.rndis*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
-		_want_vid="0x19d2"; _want_pid="0x1405"; _want_fn="ecm"
+		case "$_f1_tgt" in *ncm.0*|*ecm.ecm*|*rndis.rndis*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
+		_want_vid="0x19d2"; _want_pid="0x1408"; _want_fn="ncm"
 	fi
 
 	if [ "$_need_usb" = "1" ] && [ ! -f /tmp/u60-allow-diag-usb ]; then
@@ -292,7 +293,7 @@ ensure_openwrt_usb_gadget() {
 	done
 }
 
-# Wait briefly for S04usb.init ConfigFS g1 creation, then immediately arm CDC-ECM gadget
+# Wait briefly for S04usb.init ConfigFS g1 creation, then immediately arm CDC-NCM gadget
 for _u in 1 2 3 4 5; do
 	[ -d /sys/kernel/config/usb_gadget/g1/functions ] && break
 	sleep 1
