@@ -937,7 +937,7 @@
           <div class="mini-stat">
             <div class="mini-lbl">Wi-Fi 7</div>
             <div class="mini-val" style="font-size:14px;">${wfTags.length ? wfTags.join(' + ') : '已关闭'}</div>
-            <div class="muted">终端 ${(wf.clients || []).length} 台 · ${esc(wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US'))}</div>
+            <div class="muted">终端 ${(wf.clients || []).length} 台 · ${esc(wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-ECM') : (wf.country_code || 'US'))}</div>
           </div>
           <div class="mini-stat">
             <div class="mini-lbl">OpenClash</div>
@@ -1372,7 +1372,7 @@
         ${(wf.clients || []).length === 0
           ? `<div class="muted">暂无有线或无线终端接入</div>`
           : (wf.clients || []).map(c => {
-              const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || wf.usb_protocol || 'USB-CDC-NCM')) : (c.band || 'Wi-Fi');
+              const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || wf.usb_protocol || 'USB-CDC-ECM')) : (c.band || 'Wi-Fi');
               const rLbl = c.wired
                 ? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + (c.rate_mbps || 480) + ' Mbps'))
                 : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (c.tx_mbps || 0) + ' Mbps');

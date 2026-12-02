@@ -254,9 +254,6 @@ ensure_openwrt_usb_gadget() {
 	elif [ -f "$STATE_DIR/usb_force_ecm" ]; then
 		case "$_f1_tgt" in *ecm.ecm*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
 		_want_vid="0x19d2"; _want_pid="0x1405"; _want_fn="ecm"
-	elif [ -d /sys/kernel/config/usb_gadget/g1/functions/ncm.0 ]; then
-		case "$_f1_tgt" in *ncm.0*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
-		_want_vid="0x19d2"; _want_pid="0x1408"; _want_fn="ncm"
 	else
 		case "$_f1_tgt" in *ecm.ecm*|*rndis.rndis*) [ -z "$_udc_cur" ] && _need_usb=1 ;; *) _need_usb=1 ;; esac
 		_want_vid="0x19d2"; _want_pid="0x1405"; _want_fn="ecm"
@@ -295,7 +292,7 @@ ensure_openwrt_usb_gadget() {
 	done
 }
 
-# Wait briefly for S04usb.init ConfigFS g1 creation, then immediately arm CDC-NCM gadget
+# Wait briefly for S04usb.init ConfigFS g1 creation, then immediately arm CDC-ECM gadget
 for _u in 1 2 3 4 5; do
 	[ -d /sys/kernel/config/usb_gadget/g1/functions ] && break
 	sleep 1

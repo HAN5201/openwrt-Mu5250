@@ -326,7 +326,7 @@ const provider = {
 			if (!c || !c.mac) return;
 			const mac = String(c.mac).toLowerCase();
 			const existing = byMac.get(mac);
-			const wlbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-NCM');
+			const wlbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-ECM');
 			const isDefUsbName = !c.hostname || c.hostname === 'USB 有线设备' || / 终端$/.test(c.hostname);
 			if (existing) {
 				if (c.wired) {
