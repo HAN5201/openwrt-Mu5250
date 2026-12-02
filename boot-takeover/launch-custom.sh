@@ -22,6 +22,19 @@ klog() {
 	printf '[u60-takeover] %s\n' "$*" > /dev/kmsg 2>/dev/null || :
 }
 
+if [ -f "$STATE_DIR/cleanup_old_rootfs" ]; then
+	_old_rf="$(cat "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :)"
+	_cur_rf="$(readlink "$CUSTOM_BASE/current" 2>/dev/null || :)"
+	case "$_old_rf" in
+		"$CUSTOM_BASE/versions/"*)
+			if [ "$_old_rf" != "$_cur_rf" ] && [ -d "$_old_rf" ]; then
+				rm -rf "$_old_rf" 2>/dev/null || :
+			fi
+			;;
+	esac
+	rm -f "$STATE_DIR/cleanup_old_rootfs" 2>/dev/null || :
+fi
+
 stop_bootsplash() {
 	if [ -f /tmp/.u60-bootsplash.pid ]; then
 		_bspid="$(cat /tmp/.u60-bootsplash.pid 2>/dev/null || :)"
