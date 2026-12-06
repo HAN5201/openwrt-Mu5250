@@ -252,9 +252,15 @@ return view.extend({
 			E('h3', {}, [ 'SIM 卡 · 设备信息 · 电源与温控' ])
 		]);
 		var rcm = Number((p.rev_chg_mode != null ? p.rev_chg_mode : p.reverse_charge_mode) || 0);
+		var cpol = Number((p.chg_policy != null ? p.chg_policy : p.charge_policy) || 0);
+		var directLbl = (cpol === 2)
+			? '旁路直供（USB 零电流直供电）'
+			: ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
+				? '旁路直供（80% 久充保护）'
+				: ((p.battery_pct != null && p.battery_pct >= 100) ? '已充满（USB 直供保电）' : '旁路直供（充电保护）'));
 		var pModeMap = {
 			'otg': (rcm === 2) ? '18W 快充供电' : '反向供电 (OTG)',
-			'direct': '旁路直供（充电保护）',
+			'direct': directLbl,
 			'charging': '正在充电',
 			'battery': '电池供电'
 		};

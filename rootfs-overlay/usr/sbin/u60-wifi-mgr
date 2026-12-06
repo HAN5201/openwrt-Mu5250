@@ -1683,10 +1683,12 @@ function schedule_apply_bg(check_rollback) {
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	fs.writefile(APPLYING_FILE, '' + time());
 	fs.writefile('/tmp/.u60-force-slow', '1');
-	let sub = check_rollback ? 'apply-checked' : 'apply';
-	system(`(exec 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) </dev/null >/dev/null 2>&1 &`);
 	let st = get_live_status();
 	st.applying = true;
+	let sub = check_rollback ? 'apply-checked' : 'apply';
+	// Detach all inherited CGI/rpcd pipe descriptors and wait 1s before restarting hostapd
+	// so HTTP/ubus responses over Wi-Fi complete and ACK cleanly before radio teardown.
+	system(`(trap '' HUP PIPE; exec </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; sleep 1; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) &`);
 	return st;
 }
 
