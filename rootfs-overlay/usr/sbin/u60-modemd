@@ -2618,7 +2618,7 @@ function build_full_state(ui_active) {
 
 	// Wi-Fi live snapshot via u60-wifi-mgr (polled every 6s when active, or 0 forks when idle-sleeping)
 	if (!cached_wifi || ARGV[0] == '--once' || force_wifi_refresh) {
-		cached_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status'), {});
+		cached_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status --daemon'), {});
 		force_wifi_refresh = false;
 	}
 	let wj = cached_wifi;

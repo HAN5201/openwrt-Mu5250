@@ -296,7 +296,7 @@ return view.extend({
 		var usedDirty = false;
 
 		var trafFormSec = E('div', { 'class': 'cbi-section', 'style': 'padding:18px;margin-top:16px;' }, [
-			E('h3', { 'style': 'margin-top:0;' }, [ '流量统计与限额预警设置（与机身屏幕同步）' ]),
+			E('h3', { 'style': 'margin-top:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '流量统计与限额预警设置（与机身屏幕同步）' ]),
 			E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(190px, 1fr));gap:12px;' }, [
 				E('div', {}, [
 					E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '月度流量限额 (GB，0 为不限额)' ]),
