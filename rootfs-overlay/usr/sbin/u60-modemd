@@ -937,7 +937,9 @@ function poll_modem_medium() {
 	let rfb_has_5g = length(filter(carriers, c => c.rat == '5gnr')) > 0;
 	let rfb_has_lte = length(filter(carriers, c => c.rat == 'lte')) > 0;
 
-	let has_5g = (index(srv, "'5gnr'") >= 0) || sig_has_5g || rfb_has_5g;
+	// An NR measurement alone is not evidence of NSA when LTE-only is selected.
+	let has_5g = (index(srv, "'5gnr'") >= 0) || rfb_has_5g ||
+	               (cached_slow.mode_pref != '4g_only' && sig_has_5g);
 	let has_lte = (index(srv, "'lte'") >= 0) || sig_has_lte || rfb_has_lte;
 	let holding_grace = false;
 
@@ -954,7 +956,7 @@ function poll_modem_medium() {
 			if (mcc == '') mcc = cached_modem.mcc || '';
 			if (mnc == '') mnc = cached_modem.mnc || '';
 			if (!has_5g && !has_lte) {
-				has_5g = (index(cached_modem.rat || '', '5G') >= 0);
+				has_5g = cached_slow.mode_pref != '4g_only' && (index(cached_modem.rat || '', '5G') >= 0);
 				has_lte = (cached_modem.rat == '4G' || cached_modem.rat == '4G+' || cached_modem.rat == '5G NSA');
 			}
 		}
@@ -962,7 +964,7 @@ function poll_modem_medium() {
 		g_unreg_strikes = 0;
 	}
 
-	let target_sig = sig_has_5g ? s5_raw : (sig_has_lte ? sl_raw : sig);
+	let target_sig = (has_5g && sig_has_5g) ? s5_raw : (has_lte ? sl_raw : ((!s5_raw && !sl_raw) ? sig : ''));
 	let got_target_sig = false;
 	if ((m = match(target_sig, /RSRP:\s*'(-?[0-9.]+)/))) { rsrp = +m[1]; got_target_sig = true; }
 	if ((m = match(target_sig, /RSRQ:\s*'(-?[0-9.]+)/))) rsrq = +m[1];
