@@ -53,6 +53,7 @@ var callDelete = rpc.declare({
 	object: 'u60.euicc',
 	method: 'delete',
 	params: [ 'iccid', 'trust_profile' ],
+	reject: true,
 	expect: { '': {} }
 });
 
@@ -60,6 +61,7 @@ var callNickname = rpc.declare({
 	object: 'u60.euicc',
 	method: 'nickname',
 	params: [ 'iccid', 'nickname' ],
+	reject: true,
 	expect: { '': {} }
 });
 
@@ -67,6 +69,7 @@ var callNotifySync = rpc.declare({
 	object: 'u60.euicc',
 	method: 'notify_sync',
 	params: [ 'trust_profile' ],
+	reject: true,
 	expect: { '': {} }
 });
 
@@ -164,7 +167,7 @@ var ERROR_MESSAGES = {
 	delete_failed: '删除 Profile 失败（请确认该 Profile 已处于停用状态）。',
 	timeout: '读写卡片或连接 SM-DP+ 超时，请检查网络连通性后刷新列表确认状态。',
 	job_failed: '无法启动后台写卡任务，请稍后重试。',
-	rpc_failed: '未能確認 eUICC 管理服務的回覆，請重新整理並查看任務狀態。',
+	rpc_failed: '未能确认 eUICC 管理服务的回复，请刷新列表并查看任务状态。',
 	lpac_failed: 'eUICC 指令执行返回异常，请刷新列表查看最新状态。'
 };
 
@@ -298,6 +301,8 @@ return view.extend({
 		]).then(function(res) {
 			self.dataState = res[0] || {};
 			self.jobState = res[1] || { phase: 'idle' };
+			if (self.dataState && self.dataState.ok)
+				self.switchRefreshUntil = 0;
 			self.fullEidCache = (self.dataState && self.dataState.eid) || '';
 			self.eidRevealed = false;
 			if (self.jobState.updated)
@@ -365,7 +370,7 @@ return view.extend({
 				self.switchRefreshUntil = 0;
 				self.dataState = prof;
 				self.rerenderSections();
-				toastMsg('已重新讀取 eUICC Profile。');
+				toastMsg('已重新读取 eUICC Profile。');
 			} else if (Date.now() >= self.switchRefreshUntil) {
 				self.switchRefreshUntil = 0;
 				self.dataState = { ok: false, error: (prof && prof.error) || 'rpc_failed' };
@@ -444,8 +449,10 @@ return view.extend({
 								toastMsg('备注名称已写入 eUICC 芯片');
 								self.refreshAll(true);
 							} else {
-								toastMsg(errText(res && res.error), 'warning');
+								toastMsg(errText((res && res.error) || 'rpc_failed'), 'warning');
 							}
+						}).catch(function() {
+							toastMsg(errText('rpc_failed'), 'warning');
 						});
 					}
 				}, '保存备注')
@@ -658,7 +665,7 @@ return view.extend({
 			]));
 		} else if (this.switchRefreshUntil) {
 			nodes.push(E('div', { 'class': 'u60-eu-banner info', 'role': 'status' },
-				'切換完成，正在重新讀取 eUICC Profile…'));
+				'切换完成，正在重新读取 eUICC Profile…'));
 		} else if (job.phase === 'error' && job.error) {
 			nodes.push(E('div', { 'class': 'u60-eu-banner err' }, [
 				E('span', {}, '⚠️ 上次任务未成功：' + errText(job.error)),

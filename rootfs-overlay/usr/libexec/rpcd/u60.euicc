@@ -197,7 +197,7 @@ function runLpa(args_cmd, limit, trust, extra_env, track_action) {
 	while ((ln = handle.read('line'))) {
 		let row = parse(ln);
 		if (row.type == 'progress' && track_action && row.payload?.message) {
-			let step_lbl = PROGRESS_ZH[row.payload.message] || '正在處理 eUICC 任務…';
+			let step_lbl = PROGRESS_ZH[row.payload.message] || '正在处理 eUICC 任务…';
 			saveJob('running', track_action, '', step_lbl);
 		} else if (row.type == 'lpa' && type(row.payload) == 'object') {
 			result = row.payload;
