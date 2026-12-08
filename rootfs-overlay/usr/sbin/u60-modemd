@@ -1855,15 +1855,37 @@ function is_usb_bind_locked() {
 	return fs.access('/dev/.u60-usb-bind.lock') || fs.access('/tmp/usb_bind_in_progress');
 }
 
-function is_usb_storage_peripheral() {
-	for (let p in [
-		'/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass',
-		'/sys/bus/usb/devices/2-1/2-1:1.0/bInterfaceClass'
-	]) {
-		if (lc(read_first(p, '')) == '08') {
-			let devdir = replace(p, /\/[^\/]+\/bInterfaceClass$/, '');
-			let vid = lc(read_first(`${devdir}/idVendor`, ''));
-			if (vid != '05ac' && vid != '19d2') return true;
+function list_xhci_eth_devs() {
+	let out = [];
+	for (let nd in (fs.lsdir('/sys/class/net') || [])) {
+		if (!match(nd, /^eth\d+$/)) continue;
+		let lnk = fs.readlink(`/sys/class/net/${nd}`) || '';
+		if (index(lnk, 'xhci') >= 0 || index(lnk, 'usb') >= 0)
+			push(out, nd);
+	}
+	return out;
+}
+
+function is_usb_host_peripheral() {
+	// 1. Any external USB Host Ethernet NIC already enumerated on xHCI (e.g. RTL8156/8153/AX88179/AQC111 -> eth0)
+	if (length(list_xhci_eth_devs()) > 0)
+		return true;
+	// 2. Any non-phone USB Host peripheral on xHCI buses (USB Hub / PD Dock, Mass Storage, USB Ethernet VIDs)
+	//    Exempting these prevents DR_Swap -> device & unsolicited PR_Swap from fighting PD hubs / 2.5G NICs.
+	const ETH_VIDS = { '0bda': true, '0b95': true, '2eca': true, '0424': true, '0fe6': true, '2357': true };
+	for (let entry in (fs.lsdir('/sys/bus/usb/devices') || [])) {
+		if (!match(entry, /^[12]-[0-9.]+$/)) continue;
+		let ddir = `/sys/bus/usb/devices/${entry}`;
+		let vid = lc(read_first(`${ddir}/idVendor`, ''));
+		if (vid == '' || vid == '05ac' || vid == '19d2') continue;
+		let dcls = lc(read_first(`${ddir}/bDeviceClass`, ''));
+		if (dcls == '09') return true; // USB Hub / PD pass-through dock
+		if (ETH_VIDS[vid]) return true; // Realtek (RTL8156/8153) / ASIX / Aquantia / Microchip USB NIC
+		for (let sub in (fs.lsdir(ddir) || [])) {
+			if (!match(sub, /^[12]-[0-9.]+:[0-9.]+$/)) continue;
+			let icls = lc(read_first(`${ddir}/${sub}/bInterfaceClass`, ''));
+			if (icls == '08' || icls == '09') return true; // Mass Storage or Hub
+			if (fs.access(`${ddir}/${sub}/net`)) return true; // Any xHCI USB network interface
 		}
 	}
 	return false;
@@ -1967,6 +1989,23 @@ function ensure_usb_lan_bridged() {
 			g_usb_rebind_last_s = time();
 			delete g_usb_dangling_ok[uif];
 			pulse_usb_udc_async(uif);
+		}
+	}
+
+	// Auto-enable & bridge external xHCI USB Ethernet NICs (e.g. RTL8156 2.5G / AX88179 -> eth0) into br-lan
+	for (let eif in list_xhci_eth_devs()) {
+		let in_br = fs.access(`/sys/class/net/${eif}/brport`) ||
+		            (fs.readlink(`/sys/class/net/br-lan/brif/${eif}`) != null);
+		if (fs.access('/sys/class/net/br-lan') && !in_br) {
+			system(`ip link set dev ${eif} master br-lan txqueuelen 2000 >/dev/null 2>&1`);
+			for (let rxq in (fs.lsdir(`/sys/class/net/${eif}/queues`) || [])) {
+				if (substr(rxq, 0, 3) != 'rx-') continue;
+				fs.writefile(`/sys/class/net/${eif}/queues/${rxq}/rps_cpus`, 'd\n');
+				fs.writefile(`/sys/class/net/${eif}/queues/${rxq}/rps_flow_cnt`, '4096\n');
+			}
+		}
+		if (!is_iface_up(eif)) {
+			system(`ip link set dev ${eif} up >/dev/null 2>&1`);
 		}
 	}
 
@@ -2298,11 +2337,21 @@ function manage_usb_typec_and_lan() {
 	let ssusb_role = read_first('/sys/class/usb_role/a600000.ssusb-role-switch/role', '');
 	let ssusb_mode = read_first('/sys/devices/platform/soc/a600000.ssusb/mode', '');
 	let d_is_host = (index(d_role, '[host]') >= 0);
+	let host_periph = (d_is_host || ssusb_mode == 'host') && is_usb_host_peripheral();
 	let pd_ready = ((now_s - g_usb_attach_since_s) >= 2);
 
 	// 1. Strictly Decoupled Power & Data Role Control obeying manual rev_mode (0 vs 1):
 	//    Wait >=2s after initial Type-C attach so initial PD Source_Capabilities/PS_RDY finishes
 	//    cleanly without TCPC-PD-ERR:pd_put_tcp_event failed0, and NEVER send PR_Swap + DR_Swap in one turn.
+	//    When a real xHCI USB Host peripheral (USB 2.5G NIC / PD Hub / U-disk) is attached, NEVER force
+	//    DR_Swap -> device or unsolicited PR_Swap -> sink so we never tear down xHCI or crash PD pass-through hubs.
+	if (host_periph) {
+		g_usb_dev_since_s = 0;
+		g_usb_nocarrier_since = 0;
+		g_usb_unconf_since = 0;
+		ensure_usb_lan_bridged();
+		return;
+	}
 	if (rev_mode == 1) {
 		// Mode 1 (供电 + 供网): Explicitly source VBUS + expose CDC-NCM Device to phone/tablet
 		if (pd_ready && !pb_attached && index(p_role, '[sink]') >= 0) {
@@ -2315,7 +2364,7 @@ function manage_usb_typec_and_lan() {
 				return;
 			}
 		}
-		if (pd_ready && d_is_host && !is_usb_storage_peripheral() && (now_s - g_usb_prswap_last_s) >= 2) {
+		if (pd_ready && d_is_host && !is_usb_host_peripheral() && (now_s - g_usb_prswap_last_s) >= 2) {
 			g_usb_dev_since_s = 0;
 			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
 				g_usb_drswap_tries++;
@@ -2345,7 +2394,7 @@ function manage_usb_typec_and_lan() {
 			}
 		}
 		if (pd_ready && d_is_host && (now_s - g_usb_prswap_last_s) >= 3 &&
-		    ucsi_partner && !is_usb_storage_peripheral()) {
+		    ucsi_partner && !is_usb_host_peripheral()) {
 			g_usb_dev_since_s = 0;
 			if (g_usb_drswap_tries < 5 && (now_s - g_usb_drswap_last_s) >= 2) {
 				g_usb_drswap_tries++;
