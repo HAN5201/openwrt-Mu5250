@@ -779,14 +779,6 @@ static int draw_roam_r(gfx_ctx_t *g, int x_left, int cy)
     return 14;
 }
 
-/* Crisp compact '高铁' badge when SDX75 QMI_NAS 0x013A High-Speed Train mode is active */
-static int draw_hst_badge(gfx_ctx_t *g, int x_left, int cy)
-{
-    gfx_round_rect(g, x_left, cy - 7, 28, 14, 4, RGB(14, 165, 233), 230, RGB(56, 189, 248), 140);
-    gfx_text_vcenter(g, FONT_UI, 10, x_left + 14, cy, "高铁", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    return 28;
-}
-
 /* 0=battery, 1=charging, 2=direct bypass/chg_suspend, 3=OTG reverse power */
 static int power_mode_kind(const u60_state_t *s)
 {
@@ -1383,9 +1375,10 @@ static int draw_main_statusbar(gfx_ctx_t *g, const u60_state_t *s, const gfx_the
     int rat_w    = gfx_text_vcenter(g, rat_font, rat_sz, rx, cy, rat_s, th->txt_main, 255, ALIGN_RIGHT);
     rx -= rat_w + 5;
 
-    if (s->registered && s->hst_mode && rx > 96) {
-        draw_hst_badge(g, rx - 28, cy);
-        rx -= 32;
+    if (s->registered && s->hst_mode && rx > 80) {
+        int hst_x = rx - 15;
+        gfx_status_hst(g, hst_x, cy, th->txt_main, th->is_light);
+        rx = hst_x - 4;
     }
 
     if (s->rep_state > 0) {
