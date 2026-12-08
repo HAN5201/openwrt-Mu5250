@@ -1045,6 +1045,52 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
     return 0;
 }
 
+/* -------------------- 3b. High-Speed Train (HST) Mode via QMI NAS 0x013A -------------------- */
+static int cmd_hst_info(void) {
+    QmiContext qmi = {0};
+    char err[256] = {0};
+
+    if (open_qmi_service("libqmiservices.so", "nas_get_service_object_internal_v01",
+                         1, 409, 6, &qmi, err, sizeof(err)) != 0) {
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
+        return 1;
+    }
+
+    /* Exact 1-byte req / 12-byte resp struct from Stock B31 zte_topsw_nwinfo (0x3d2a8 & 0x29c2c):
+     * resp[0..3]=result, resp[4..7]=error, resp[8]=lte_valid, resp[9]=lte, resp[10]=nr_valid, resp[11]=nr */
+    uint8_t req[1] = {0};
+    uint8_t resp[16];
+    memset(resp, 0, sizeof(resp));
+
+    int rc = qmi.send(qmi.client, 0x013A, req, 1, resp, 12, 3000);
+    uint32_t qres = 0, qerr = 0;
+    memcpy(&qres, resp + 0, 4);
+    memcpy(&qerr, resp + 4, 4);
+
+    close_qmi_service(&qmi);
+
+    if (rc != 0 || qres != 0) {
+        printf("{\"ok\":false,\"rc\":%d,\"qmi_result\":%u,\"qmi_error\":%u}\n", rc, qres, qerr);
+        return 1;
+    }
+
+    uint8_t lte_valid = resp[8];
+    uint8_t lte_val   = resp[9];
+    uint8_t nr_valid  = resp[10];
+    uint8_t nr_val    = resp[11];
+    bool lte_on = (lte_valid == 1 && lte_val != 0);
+    bool nr_on  = (nr_valid == 1 && nr_val != 0);
+    bool active = lte_on || nr_on;
+
+    printf("{\"ok\":true,\"hst\":%s,\"hst_lte\":%u,\"hst_5g\":%u,\"hst_lte_valid\":%u,\"hst_5g_valid\":%u}\n",
+           active ? "true" : "false",
+           (unsigned)(lte_on ? lte_val : 0),
+           (unsigned)(nr_on ? nr_val : 0),
+           (unsigned)lte_valid,
+           (unsigned)nr_valid);
+    return 0;
+}
+
 /* -------------------- diag-router Lifecycle Helper -------------------- */
 #include <dirent.h>
 
@@ -4726,7 +4772,7 @@ static int cmd_nfc_set(bool enable, const char *ssid, const char *enc, const cha
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|hst-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
@@ -4737,6 +4783,8 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "ca-info") == 0) {
         bool dump_raw = (argc >= 3 && strcmp(argv[2], "--raw") == 0);
         return cmd_ca_info(dump_raw);
+    } else if (strcmp(cmd, "hst-info") == 0) {
+        return cmd_hst_info();
     } else if (strcmp(cmd, "lock-lte") == 0 && argc >= 4) {
         return cmd_cell_lock_lte(true, (uint16_t)strtoul(argv[2], NULL, 10), (uint32_t)strtoul(argv[3], NULL, 10));
     } else if (strcmp(cmd, "unlock-lte") == 0) {

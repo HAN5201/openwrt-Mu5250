@@ -1154,6 +1154,7 @@
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <span class="badge ${air ? 'b-amber' : 'b-green'}" id="hm-rat">${air ? '飞行模式' : esc(m.rat || '5G')}</span>
             <span class="badge b-amber" id="hm-roam" style="${(!air && m.roaming) ? '' : 'display:none;'}">R</span>
+            <span class="badge b-purp" id="hm-hst" style="${(!air && m.hst_mode) ? '' : 'display:none;'}">${m.hst_5g && m.hst_lte ? '高铁模式 · 5G+4G' : (m.hst_5g ? '高铁模式 · 5G' : (m.hst_lte ? '高铁模式 · 4G' : '高铁模式'))}</span>
             <span class="badge b-blue" id="hm-band">${air ? '射频已关' : (esc(m.band || '--') + ' · ' + (m.bandwidth_mhz || 0) + ' MHz')}</span>
             <span class="badge b-amber" id="hm-lock" style="${(cl.nr_locked || cl.lte_locked) ? '' : 'display:none;'}">小区锁定</span>
           </div>
@@ -1270,6 +1271,12 @@
     }
     const roamEl = document.getElementById('hm-roam');
     if (roamEl) roamEl.style.display = (!air && m.roaming) ? '' : 'none';
+    const hstEl = document.getElementById('hm-hst');
+    if (hstEl) {
+      hstEl.style.display = (!air && m.hst_mode) ? '' : 'none';
+      const hstTxt = m.hst_5g && m.hst_lte ? '高铁模式 · 5G+4G' : (m.hst_5g ? '高铁模式 · 5G' : (m.hst_lte ? '高铁模式 · 4G' : '高铁模式'));
+      if (hstEl.textContent !== hstTxt) hstEl.textContent = hstTxt;
+    }
     const lockEl = document.getElementById('hm-lock');
     if (lockEl) lockEl.style.display = (cl.nr_locked || cl.lte_locked) ? '' : 'none';
 
