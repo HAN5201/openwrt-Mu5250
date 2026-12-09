@@ -1214,6 +1214,129 @@ function poll_modem_medium() {
 	};
 }
 
+// Lightweight (~15ms) libzteqmi 0x000B CA SCC refresh without spawning heavy qmicli NAS queries:
+// Keeps PCC/SCC carrier state (1=待命 <-> 2=激活) and SCC RSRP/RSRQ/SINR/RSSI responsive in real time
+// during 5-10s high-throughput speedtest bursts while heavy qmicli NAS polling remains safely throttled.
+function poll_ca_sccs_fast() {
+	if (fs.access('/data/openwrt-custom/state/airplane-mode.enabled') ||
+	    cached_slow.sim_state != 'ready' ||
+	    !cached_modem.registered)
+		return;
+	let ca_raw = sh(`${QMI_DIAG} ca-info`);
+	let caj = safe_json(ca_raw, {});
+	if (!caj || !caj.ok)
+		return;
+
+	let prev_list = cached_modem.carriers || [];
+	let base_carriers = [];
+	for (let i = 0; i < length(prev_list); i++) {
+		let pc = prev_list[i];
+		if (!pc) continue;
+		if (i == 0 || pc.state == null) {
+			let bc = { ...pc };
+			delete bc.state;
+			push(base_carriers, bc);
+		}
+	}
+	if (length(base_carriers) == 0)
+		return;
+
+	let has_5g = length(filter(base_carriers, c => c.rat == '5gnr')) > 0 ||
+	             (cached_slow.mode_pref != '4g_only' && index(cached_modem.rat || '', '5G') >= 0);
+	let has_lte = length(filter(base_carriers, c => c.rat == 'lte')) > 0 ||
+	              (cached_modem.rat == '4G' || cached_modem.rat == '4G+' || cached_modem.rat == '5G NSA');
+
+	let nr_pcc = null, lte_pcc = null;
+	for (let bc in base_carriers) {
+		if (bc.rat == '5gnr' && !nr_pcc) nr_pcc = bc;
+		else if (bc.rat == 'lte' && !lte_pcc) lte_pcc = bc;
+	}
+	let nr_rsrp = nr_pcc?.rsrp ?? (has_5g ? cached_modem.rsrp : null);
+	let nr_rsrq = nr_pcc?.rsrq ?? (has_5g ? cached_modem.rsrq : null);
+	let nr_sinr = nr_pcc?.sinr ?? (has_5g ? cached_modem.sinr : null);
+	let nr_rssi = nr_pcc?.rssi ?? (has_5g ? cached_modem.rssi : null);
+	let lte_rsrp = lte_pcc?.rsrp ?? (!has_5g ? cached_modem.rsrp : null);
+	let lte_rsrq = lte_pcc?.rsrq ?? (!has_5g ? cached_modem.rsrq : null);
+	let lte_sinr = lte_pcc?.sinr ?? (!has_5g ? cached_modem.sinr : null);
+	let lte_rssi = lte_pcc?.rssi ?? (!has_5g ? cached_modem.rssi : null);
+
+	let ca_now_ms = now_monotonic_ms();
+	let qsh_cells = load_fresh_qsh_cells(ca_now_ms);
+	if (has_5g && caj.nr_pcc_rssi != null && caj.nr_pcc_rssi > -120 && caj.nr_pcc_rssi <= -20) {
+		nr_rssi = +caj.nr_pcc_rssi;
+		cached_modem.rssi = nr_rssi;
+		if (nr_pcc) nr_pcc.rssi = nr_rssi;
+	}
+
+	let carriers = base_carriers;
+	if (has_5g && type(caj.nr_sccs) == 'array') {
+		let nr_scc_idx = 0;
+		for (let scc in caj.nr_sccs) {
+			if (!scc || !scc.band) continue;
+			enrich_scc_signal(scc, nr_scc_idx, 'NR5G', nr_rsrp, nr_rsrq, nr_sinr, nr_rssi, qsh_cells, ca_now_ms);
+			nr_scc_idx++;
+			let dup = false;
+			for (let c in carriers) {
+				if (c.rat == '5gnr' && scc.arfcn > 0 && c.arfcn == scc.arfcn) {
+					if (scc.pci != null) c.pci = scc.pci;
+					if (c.rsrp == null && scc.rsrp != null) c.rsrp = scc.rsrp;
+					if (c.rsrq == null && scc.rsrq != null) c.rsrq = scc.rsrq;
+					if (c.sinr == null && scc.sinr != null) c.sinr = scc.sinr;
+					if (c.rssi == null && scc.rssi != null) c.rssi = scc.rssi;
+					if (scc.ul != null) c.ul = scc.ul;
+					if (scc.state != null) c.state = scc.state;
+					if (!c.bandwidth_mhz && scc.bandwidth_mhz) c.bandwidth_mhz = scc.bandwidth_mhz;
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) push(carriers, scc);
+		}
+	}
+	if (has_lte && type(caj.lte_sccs) == 'array') {
+		let lte_scc_idx = 0;
+		for (let scc in caj.lte_sccs) {
+			if (!scc || !scc.band) continue;
+			enrich_scc_signal(scc, lte_scc_idx, 'LTE', lte_rsrp, lte_rsrq, lte_sinr, lte_rssi, qsh_cells, ca_now_ms);
+			lte_scc_idx++;
+			let dup = false;
+			for (let c in carriers) {
+				if (c.rat == 'lte' && scc.arfcn > 0 && c.arfcn == scc.arfcn) {
+					if (scc.pci != null) c.pci = scc.pci;
+					if (c.rsrp == null && scc.rsrp != null) c.rsrp = scc.rsrp;
+					if (c.rsrq == null && scc.rsrq != null) c.rsrq = scc.rsrq;
+					if (c.sinr == null && scc.sinr != null) c.sinr = scc.sinr;
+					if (c.rssi == null && scc.rssi != null) c.rssi = scc.rssi;
+					if (scc.ul != null) c.ul = scc.ul;
+					if (scc.state != null) c.state = scc.state;
+					if (!c.bandwidth_mhz && scc.bandwidth_mhz) c.bandwidth_mhz = scc.bandwidth_mhz;
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) push(carriers, scc);
+		}
+	}
+
+	let nr_cnt = length(filter(carriers, c => c.rat == '5gnr'));
+	let lte_cnt = length(filter(carriers, c => c.rat == 'lte'));
+	if (has_5g && nr_cnt < 1) nr_cnt = 1;
+	if (has_lte && lte_cnt < 1) lte_cnt = 1;
+	if (has_5g) {
+		if (nr_cnt >= 3) cached_modem.rat = '5GA';
+		else if (nr_cnt == 2) cached_modem.rat = '5G+';
+		else if (has_lte) cached_modem.rat = '5G NSA';
+		else cached_modem.rat = '5G';
+	} else if (has_lte) {
+		cached_modem.rat = (lte_cnt >= 2) ? '4G+' : '4G';
+	}
+	cached_modem.band = (length(carriers) > 0) ? join('+', map(carriers, c => c.band)) : '--';
+	let bw_total = 0;
+	for (let c in carriers) bw_total += (c.bandwidth_mhz || 0);
+	cached_modem.bandwidth_mhz = bw_total;
+	cached_modem.carriers = carriers;
+}
+
 let prev_sms_sig = null;
 let prev_sms_cnt = 0;
 let prev_sms_time = '';
@@ -1831,6 +1954,7 @@ let force_wifi_refresh = true;
 let g_last_saved_bat_pct = -1;
 let g_prev_udc_state = '';
 let g_usb_had_brport = {};
+let g_usb_quiesced_zombies = {};
 let g_usb_nocarrier_since = 0;
 let g_usb_unconf_since = 0;
 let g_usb_ecm_tried = false;
@@ -1853,9 +1977,10 @@ function is_usb_bind_locked() {
 function list_xhci_eth_devs() {
 	let out = [];
 	for (let nd in (fs.lsdir('/sys/class/net') || [])) {
-		if (!match(nd, /^eth\d+$/)) continue;
 		let lnk = fs.readlink(`/sys/class/net/${nd}`) || '';
-		if (index(lnk, 'xhci') >= 0 || index(lnk, 'usb') >= 0)
+		if (match(nd, /^eth\d+$/) && (index(lnk, 'xhci') >= 0 || index(lnk, 'usb') >= 0))
+			push(out, nd);
+		else if (match(nd, /^usb\d+$/) && index(lnk, 'xhci') >= 0)
 			push(out, nd);
 	}
 	return out;
@@ -1897,10 +2022,19 @@ function ensure_usb_lan_bridged() {
 
 	if (host_mode || !has_udc) {
 		g_usb_had_brport = {};
-		if (host_mode && !is_usb_bind_locked() && read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
-			fs.writefile('/sys/kernel/config/usb_gadget/g1/UDC', '\n');
+		if (!is_usb_bind_locked()) {
+			if (host_mode && read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
+				fs.writefile('/sys/kernel/config/usb_gadget/g1/UDC', '\n');
+			}
+			for (let uif in USB_GADGET_NETDEVS) {
+				if (!g_usb_quiesced_zombies[uif] && !fs.access(`/sys/class/net/${uif}`) && read_proc_net_pkts(uif) != null) {
+					g_usb_quiesced_zombies[uif] = true;
+					system(`ip link set dev ${uif} down >/dev/null 2>&1; ip link set dev ${uif} nomaster >/dev/null 2>&1`);
+				}
+			}
 		}
 	} else {
+		g_usb_quiesced_zombies = {};
 		let br_mac = lc(read_first('/sys/class/net/br-lan/address', '02:52:50:00:01:fe'));
 		let usb_pfx = get_usb_dev_pfx(br_mac);
 		let usb_mac_map = {
@@ -3360,9 +3494,24 @@ poll_modem_medium();
 poll_modem_slow();
 build_full_state(true);
 
+function peek_live_wan_bps() {
+	if (prev_rx == null || prev_net_ms <= 0) return g_live_wan_bps;
+	let t_ms = now_monotonic_ms();
+	if (t_ms <= prev_net_ms) return g_live_wan_bps;
+	let env5g = read_live_5g_env();
+	let wan_if = (env5g.iface != '' && fs.access(`/sys/class/net/${env5g.iface}`)) ? env5g.iface : 'rmnet_data0';
+	let rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, -1);
+	let tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, -1);
+	if (rx_b < prev_rx || tx_b < prev_tx) return g_live_wan_bps;
+	let dt_s = (t_ms - prev_net_ms) / 1000.0;
+	if (dt_s <= 0.05) return g_live_wan_bps;
+	return int((((rx_b - prev_rx) + (tx_b - prev_tx)) * 8) / dt_s);
+}
+
 let tick = 1;
 let g_last_sim_poll_s = time();
 let g_last_medium_poll_ms = now_monotonic_ms();
+let g_last_ca_fast_ms = g_last_medium_poll_ms;
 let g_last_ui_sms_s = time();
 let g_last_ui_slow_s = time();
 while (true) {
@@ -3380,7 +3529,21 @@ while (true) {
 	                                          cached_wifi.radios?.['6g']?.enabled ||
 	                                          cached_wifi.repeater?.enabled);
 
-	let high_tput = (g_live_wan_bps > 25000000);
+	let cur_wan_bps = peek_live_wan_bps();
+	if (g_live_wan_bps > cur_wan_bps) cur_wan_bps = g_live_wan_bps;
+	let high_tput = (cur_wan_bps > 25000000);
+	let active_tput = (cur_wan_bps > 2000000);
+	let has_active_scc = false;
+	for (let ci = 1; ci < length(cached_modem.carriers || []); ci++) {
+		if (int(cached_modem.carriers[ci]?.state ?? 0) == 2) {
+			has_active_scc = true;
+			break;
+		}
+	}
+	let st_pid_now = int(read_first('/tmp/u60-speedtest.pid', '0')) || 0;
+	let st_worker_pid = int(read_first('/var/run/luci-speedtest/worker.pid', '0')) || 0;
+	let st_active_now = (st_pid_now > 1 && fs.access(`/proc/${st_pid_now}`)) ||
+	                    (st_worker_pid > 1 && fs.readlink(`/proc/${st_worker_pid}/exe`) == '/usr/libexec/luci-speedtest/better-speedtest');
 	let sim_iv_s = high_tput ? 15 : 3;
 	let med_iv_ms = high_tput ? 8000 : (web_fast ? 2500 : 3500);
 	let sms_iv_s = high_tput ? 15 : 6;
@@ -3394,7 +3557,12 @@ while (true) {
 	let medium_due = ((loop_t0_ms - g_last_medium_poll_ms) >= med_iv_ms) || (loop_t0_ms < g_last_medium_poll_ms);
 	if (swapped || force_slow || ((web_fast || scr_awake) && medium_due) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 12 == 0))) {
 		g_last_medium_poll_ms = loop_t0_ms;
+		g_last_ca_fast_ms = loop_t0_ms;
 		poll_modem_medium();
+	} else if (g_autosleep_mode != 's2idle' && (active_tput || has_active_scc || st_active_now) &&
+	           (((loop_t0_ms - g_last_ca_fast_ms) >= 1200) || (loop_t0_ms < g_last_ca_fast_ms))) {
+		g_last_ca_fast_ms = loop_t0_ms;
+		poll_ca_sccs_fast();
 	}
 	if (ui_active && (now_s - g_last_ui_sms_s) >= sms_iv_s) {
 		g_last_ui_sms_s = now_s;
@@ -3498,7 +3666,15 @@ while (true) {
 	                      read_first('/sys/class/udc/a600000.dwc3/state', '') != 'configured';
 	let elapsed_ms = now_monotonic_ms() - loop_t0_ms;
 	if (elapsed_ms < 0) elapsed_ms = 0;
-	let target_ms = web_fast ? 1000 : ((ui_active || usb_negotiating) ? 2000 : (g_autosleep_mode == 's2idle' ? 1500 : 5000));
+	let post_scc_active = false;
+	for (let ci = 1; ci < length(cached_modem.carriers || []); ci++) {
+		if (int(cached_modem.carriers[ci]?.state ?? 0) == 2) {
+			post_scc_active = true;
+			break;
+		}
+	}
+	let ca_tracking = (g_live_wan_bps > 2000000 || post_scc_active || st_active_now);
+	let target_ms = web_fast ? 1000 : (ca_tracking ? 1200 : ((ui_active || usb_negotiating) ? 2000 : (g_autosleep_mode == 's2idle' ? 1500 : 5000)));
 	let wait_ms = target_ms - elapsed_ms;
 	if (wait_ms < 100) wait_ms = 100;
 	sleep(wait_ms);

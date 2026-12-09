@@ -295,18 +295,24 @@ function normalize_6g_psc_channel(ch, country) {
 	return 37;
 }
 
+function is_5g_ht40_plus(ch) {
+	ch = int(ch) || 36;
+	if (ch >= 149)
+		return (int((ch - 149) / 4) % 2) == 0;
+	return (int((ch - 36) / 4) % 2) == 0;
+}
+
 function compute_5g_seg0(ch, htmode) {
 	ch = normalize_5g_channel(ch, htmode);
+	if (ch == 165 || htmode == 'EHT20' || htmode == 'HT20') {
+		return ch;
+	}
 	if (htmode == 'EHT160' || htmode == 'HE160') {
 		if (ch >= 100 && ch <= 128) return 114;
 		return 50;
 	}
-	if (htmode == 'EHT20' || htmode == 'HT20') {
-		return ch;
-	}
 	if (htmode == 'EHT40' || htmode == 'HT40') {
-		let plus = (((ch - 36) / 4) % 2 == 0);
-		return plus ? (ch + 2) : (ch - 2);
+		return is_5g_ht40_plus(ch) ? (ch + 2) : (ch - 2);
 	}
 	if (ch >= 36 && ch <= 48) return 42;
 	if (ch >= 52 && ch <= 64) return 58;
@@ -481,6 +487,7 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 		let ch = normalize_5g_channel(r.channel || 36, eff_ht);
 		if (hbs_5g_6g && ch > 48) ch = 36;
 		else if (rep_on && ch >= 52 && ch <= 144) ch = 36;
+		if (ch == 165) eff_ht = 'EHT20';
 		let is160 = (eff_ht == 'EHT160' || eff_ht == 'HE160');
 		let is40  = (eff_ht == 'EHT40' || eff_ht == 'HT40');
 		let is20  = (eff_ht == 'EHT20' || eff_ht == 'HT20');
@@ -502,8 +509,8 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 			'ieee80211ax=1',
 			'ieee80211be=1');
 		if (!is20) {
-			let plus = (((ch - 36) / 4) % 2 == 0);
-			push(lines, plus ? 'ht_capab=[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40-][HT40+][SHORT-GI-20][SHORT-GI-40]');
+			let plus = is_5g_ht40_plus(ch);
+			push(lines, plus ? 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]' : 'ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]');
 		} else {
 			push(lines, 'ht_capab=[SHORT-GI-20]');
 		}

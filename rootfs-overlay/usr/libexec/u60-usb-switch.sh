@@ -23,7 +23,8 @@ for pm in /sys/devices/platform/soc/a600000.ssusb/power/control \
           /sys/devices/platform/soc/ff4000.hsphy/power/control; do
 	[ -f "$pm" ] && echo auto > "$pm" 2>/dev/null || :
 done
-if [ -w /sys/devices/platform/soc/a600000.ssusb/speed ] && \
+if [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "peripheral" ] && \
+   [ -w /sys/devices/platform/soc/a600000.ssusb/speed ] && \
    [ "$(cat /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :)" != "super-speed-plus" ]; then
 	echo super-speed-plus > /sys/devices/platform/soc/a600000.ssusb/speed 2>/dev/null || :
 fi
@@ -47,13 +48,16 @@ quiesce_usb_netdevs() {
 	done
 	_quiesced=0
 	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 $_dyn_ifs; do
-		[ -d "/sys/class/net/$uif" ] || continue
-		case "$uif" in
-			usb*)
-				devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
-				case "$devp" in *xhci*) continue ;; esac
-				;;
-		esac
+		if [ -d "/sys/class/net/$uif" ]; then
+			case "$uif" in
+				usb*)
+					devp="$(readlink "/sys/class/net/$uif" 2>/dev/null || :)"
+					case "$devp" in *xhci*) continue ;; esac
+					;;
+			esac
+		elif ! grep -q "^[[:space:]]*${uif}:" /proc/net/dev 2>/dev/null; then
+			continue
+		fi
 		ip link set dev "$uif" down 2>/dev/null || :
 		ip link set dev "$uif" nomaster 2>/dev/null || :
 		_quiesced=1
@@ -63,16 +67,25 @@ quiesce_usb_netdevs() {
 	fi
 }
 
+has_zombie_gadget_netdev() {
+	for uif in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0; do
+		if [ ! -d "/sys/class/net/$uif" ] && grep -q "^[[:space:]]*${uif}:" /proc/net/dev 2>/dev/null; then
+			return 0
+		fi
+	done
+	return 1
+}
+
 # NEVER bind or reconfigure USB Gadget while DWC3 / Type-C is in xHCI HOST mode
-# (e.g. PD Pass-Through USB 2.5G NIC dock or OTG storage attached)!
+# (e.g. PD Pass-Through USB 2.5G NIC dock, bus-powered Type-C NIC, or OTG storage attached)!
 if is_host_role; then
 	exec 9>"$USB_FLOCK"
 	flock -n 9 || exit 0
-	if [ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ]; then
+	if [ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ] || has_zombie_gadget_netdev; then
 		echo "$$" > "$USB_LOCK"
 		trap 'rm -f "$USB_LOCK"' EXIT INT TERM
 		quiesce_usb_netdevs
-		echo "" > "$G1/UDC" 2>/dev/null || :
+		[ -n "$(cat "$G1/UDC" 2>/dev/null || :)" ] && echo "" > "$G1/UDC" 2>/dev/null || :
 		rm -f "$USB_LOCK"
 	fi
 	exit 0
@@ -484,15 +497,21 @@ fi
 
 tries=0
 udcname=""
-while [ "$tries" -lt 10 ]; do
+max_udc_tries=10
+if [ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "none" ]; then
+	max_udc_tries=1
+fi
+while [ "$tries" -lt "$max_udc_tries" ]; do
 	is_host_role && break
 	udcname="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"
 	if [ -n "$udcname" ]; then
-		echo "$udcname" > UDC 2>/dev/null || :
+		if ! is_host_role; then
+			echo "$udcname" > UDC 2>/dev/null || :
+		fi
 		break
 	fi
 	tries=$((tries + 1))
-	sleep 1
+	[ "$tries" -lt "$max_udc_tries" ] && sleep 1
 done
 
 if [ -n "$udcname" ] && ! is_host_role; then

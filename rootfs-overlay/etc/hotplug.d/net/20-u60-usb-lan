@@ -6,6 +6,26 @@
 case "$INTERFACE" in
 	ecm0|rndis0|ncm0|usb[0-9]*)
 		if [ "$ACTION" = "add" ] || [ "$ACTION" = "register" ]; then
+			case "$INTERFACE" in
+				usb*)
+					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
+					case "$devpath" in
+						*xhci*)
+							if [ -d /sys/class/net/br-lan ] && [ ! -L "/sys/class/net/$INTERFACE/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$INTERFACE" ]; then
+								ip link set dev "$INTERFACE" master br-lan 2>/dev/null || :
+							fi
+							ip link set dev "$INTERFACE" txqueuelen 2000 2>/dev/null || :
+							ip link set dev "$INTERFACE" up 2>/dev/null || :
+							for rxq in /sys/class/net/$INTERFACE/queues/rx-*; do
+								[ -d "$rxq" ] || continue
+								echo d > "$rxq/rps_cpus" 2>/dev/null || :
+								echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || :
+							done
+							exit 0
+							;;
+					esac
+					;;
+			esac
 			[ -f /dev/.u60-usb-bind.lock ] && exit 0
 			[ "$(cat /sys/class/power/zte_power/powerbank_zte/online_mbb 2>/dev/null || echo 0)" = "1" ] && exit 0
 			[ "$(cat /sys/devices/platform/soc/a600000.ssusb/mode 2>/dev/null || :)" = "host" ] && exit 0
@@ -15,12 +35,6 @@ case "$INTERFACE" in
 			case "$_act_uif" in
 				""|*"("*|*" "*) ;;
 				*) [ "$INTERFACE" = "$_act_uif" ] || exit 0 ;;
-			esac
-			case "$INTERFACE" in
-				usb*)
-					devpath="$(readlink "/sys/class/net/$INTERFACE" 2>/dev/null || :)"
-					case "$devpath" in *xhci*) exit 0 ;; esac
-					;;
 			esac
 			if [ -d "/sys/class/net/$INTERFACE" ]; then
 				USB_DEV_PFX=""
@@ -116,12 +130,12 @@ case "$INTERFACE" in
 						;;
 				esac
 			fi
-			for eif in /sys/class/net/eth[0-9]*; do
+			for eif in /sys/class/net/eth[0-9]* /sys/class/net/usb[0-9]*; do
 				[ -d "$eif" ] || continue
 				ename="${eif##*/}"
 				epath="$(readlink "$eif" 2>/dev/null || :)"
-				case "$epath" in
-					*xhci*|*usb*)
+				case "$ename:$epath" in
+					eth*:*xhci*|eth*:*usb*|usb*:*xhci*)
 						if [ ! -L "/sys/class/net/$ename/master" ] && [ ! -L "/sys/class/net/br-lan/brif/$ename" ]; then
 							ip link set dev "$ename" master br-lan 2>/dev/null || :
 						fi
