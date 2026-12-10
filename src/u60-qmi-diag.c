@@ -671,16 +671,12 @@ static bool ambr_prefer(const AmbrInfo *cand, unsigned slot, const AmbrInfo *bes
 }
 
 static int cmd_ambr(void) {
-    /* Probe all valid 3GPP 5G PDU Session IDs (1..15) and LTE EPS Bearer IDs (5..15)
-     * so carriers whose data session lands on PDU ID > 2 (e.g. China Telecom with
-     * ctims/hos occupying early IDs) or EBI > 5 are always discovered. */
+    /* CRITICAL: req[10] is an unchecked internal index in SDX75 MPSS zte_srv (not a 3GPP
+     * PDU Session ID). Stock zte_topsw_data (0x26cd8/0x26d48/0x26df4) ONLY ever queries
+     * these exact 3 pairs; passing any other type (e.g. 3..15) causes out-of-bounds reads
+     * and MPSS memheap corruption / SSR crash loops! */
     static const struct { uint16_t id; uint8_t type; } slots[] = {
-        {0xB800, 1},  {0xB800, 2},  {0xB800, 3},  {0xB800, 4},  {0xB800, 5},
-        {0xB800, 6},  {0xB800, 7},  {0xB800, 8},  {0xB800, 9},  {0xB800, 10},
-        {0xB800, 11}, {0xB800, 12}, {0xB800, 13}, {0xB800, 14}, {0xB800, 15},
-        {0xB0E2, 5},  {0xB0E2, 6},  {0xB0E2, 7},  {0xB0E2, 8},  {0xB0E2, 9},
-        {0xB0E2, 10}, {0xB0E2, 11}, {0xB0E2, 12}, {0xB0E2, 13}, {0xB0E2, 14},
-        {0xB0E2, 15}
+        {0xB800, 1}, {0xB800, 2}, {0xB0E2, 5}
     };
     AmbrInfo info = {0};
     unsigned best_slot = 0;
