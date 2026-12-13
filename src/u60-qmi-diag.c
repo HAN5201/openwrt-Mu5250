@@ -5131,9 +5131,17 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
                 clock_gettime(CLOCK_MONOTONIC, &loop_t1);
                 long long elapsed_us = (long long)(loop_t1.tv_sec - loop_t0.tv_sec) * 1000000LL
                                      + (long long)(loop_t1.tv_nsec - loop_t0.tv_nsec) / 1000LL;
-                /* Real QRTR IPC takes >=250us so delay stays 0us on hardware; guard prevents spin in synthetic host tests. */
-                if (elapsed_us >= 0 && elapsed_us < 50)
-                    usleep(200);
+                uint64_t idle_check_mono = monotonic_ms();
+                bool in_burst = (idle_check_mono - started_mono < 500ULL) ||
+                                (last_fresh_mono != 0 && idle_check_mono - last_fresh_mono < 300ULL);
+                if (in_burst) {
+                    /* Keep 0us hardware-rate polling during active RRC/NAS handshakes; guard synthetic host mocks. */
+                    if (elapsed_us >= 0 && elapsed_us < 50)
+                        usleep(200);
+                } else {
+                    /* Quiet air interface: 1.5ms (~600 Hz) backoff avoids 100% CPU / QRTR saturation over long captures. */
+                    usleep(1500);
+                }
             }
         }
     }
