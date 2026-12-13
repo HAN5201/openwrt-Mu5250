@@ -3117,6 +3117,9 @@ function build_full_state(ui_active) {
 		sip_port: int(vj.sip_port || vcfg_fb.sip_port || 5060),
 		sip_registered: !!vj.sip_registered,
 		sip_peer: vj.sip_peer || '',
+		vm_active: !!vj.vm_active,
+		vm_phase: int(vj.vm_phase || 0),
+		vm_unread: (vj.vm_unread != null) ? int(vj.vm_unread) : null,
 		https_ready: !!vj.https_ready,
 		ws_clients: int(vj.ws_clients || 0)
 	};

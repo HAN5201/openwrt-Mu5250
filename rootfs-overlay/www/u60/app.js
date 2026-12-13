@@ -54,6 +54,7 @@
   let voiceData = null;
   let voiceDataTs = 0;
   let stateVoiceTs = 0;
+  let vmReadOptimisticUntil = 0;
   let initialVoiceFetched = false;
   let voiceAudioStartingPromise = null;
   let voiceAudioSessionId = 0;
@@ -2795,7 +2796,9 @@
   function getMergedVoice() {
     const sv = (state && state.voice) || {};
     const vd = voiceData || {};
+    const now = Date.now();
     const useSvLive = !!(sv.call_state && stateVoiceTs > voiceDataTs && (stateVoiceTs - voiceDataTs) >= 1800);
+    const useSvUnread = useSvLive && now >= vmReadOptimisticUntil && (stateVoiceTs - voiceDataTs) >= 4500;
     return Object.assign({
       enabled: true,
       ims_registered: false,
@@ -2843,7 +2846,7 @@
       sip_peer: sv.sip_peer,
       vm_active: sv.vm_active != null ? sv.vm_active : vd.vm_active,
       vm_phase: sv.vm_phase != null ? sv.vm_phase : vd.vm_phase,
-      vm_unread: sv.vm_unread != null ? sv.vm_unread : vd.vm_unread,
+      vm_unread: (useSvUnread && sv.vm_unread != null) ? sv.vm_unread : (vd.vm_unread != null ? vd.vm_unread : sv.vm_unread),
       last_error: sv.last_error != null ? sv.last_error : vd.last_error
     } : {}));
   }
@@ -3221,14 +3224,15 @@
           ${vms.length === 0
             ? `<div class="muted" style="text-align:center;padding:12px 0;">暂无语音留言</div>`
             : vms.map(m => {
+                const isUnread = (m.unread != null) ? !!m.unread : !m.read;
                 const wavUrl = `${API}?action=voicemail_wav&id=${encodeURIComponent(m.id)}&token=${encodeURIComponent(token)}`;
                 const dlUrl = `${wavUrl}&dl=1`;
                 return `
-                  <div style="padding:10px 12px;margin-bottom:8px;border-radius:12px;background:rgba(15,23,42,0.45);border:1px solid ${m.unread ? 'rgba(239,68,68,0.42)' : 'rgba(148,163,184,0.14)'};">
+                  <div class="vm-card-el" data-vmid="${esc(m.id)}" style="padding:10px 12px;margin-bottom:8px;border-radius:12px;background:rgba(15,23,42,0.45);border:1px solid ${isUnread ? 'rgba(239,68,68,0.42)' : 'rgba(148,163,184,0.14)'};">
                     <div class="row-between" style="gap:8px;flex-wrap:wrap;">
                       <div>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                          <span class="badge ${m.unread ? 'b-red' : 'b-gray'} vm-badge-el" data-vmid="${esc(m.id)}">${m.unread ? '新留言' : '已读'}</span>
+                          <span class="badge ${isUnread ? 'b-red' : 'b-gray'} vm-badge-el" data-vmid="${esc(m.id)}">${isUnread ? '新留言' : '已读'}</span>
                           <b style="font-size:14.5px;">${esc(m.number || '未知号码')}</b>
                           ${m.rat ? `<span class="badge b-blue">${esc(m.rat)}</span>` : ''}
                         </div>
@@ -3240,7 +3244,7 @@
                         <button class="icon-btn vc-vm-del-btn" data-vmid="${esc(m.id)}" style="color:#f87171;">删除</button>
                       </div>
                     </div>
-                    <audio class="vm-audio-el" data-vmid="${esc(m.id)}" data-unread="${m.unread ? '1' : '0'}" controls preload="metadata" src="${wavUrl}" style="width:100%;height:36px;margin-top:8px;"></audio>
+                    <audio class="vm-audio-el" data-vmid="${esc(m.id)}" data-unread="${isUnread ? '1' : '0'}" controls preload="metadata" src="${wavUrl}" style="width:100%;height:36px;margin-top:8px;"></audio>
                   </div>
                 `;
               }).join('')}
@@ -3453,16 +3457,29 @@
 
       const vmReadAll = document.getElementById('vc-vm-readall');
       if (vmReadAll) vmReadAll.onclick = async () => {
+        vmReadOptimisticUntil = Date.now() + 5000;
         const r = await api('voice_vm_read', { id: 'all' });
         if (r && r.ok) applyFreshVoiceData(r);
+        lastVmUnread = 0;
         updateHubBadgesLive();
+        if (isVmAudioPlaying()) {
+          document.querySelectorAll('.vm-audio-el').forEach(a => { a.dataset.unread = '0'; });
+          document.querySelectorAll('.vm-card-el').forEach(c => { c.style.borderColor = 'rgba(148,163,184,0.14)'; });
+          document.querySelectorAll('.vm-badge-el').forEach(b => {
+            b.className = 'badge b-gray vm-badge-el';
+            b.textContent = '已读';
+          });
+          vmReadAll.remove();
+        }
         await pollStatus(false);
         if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
       };
       const vmClear = document.getElementById('vc-vm-clear');
       if (vmClear) vmClear.onclick = async () => {
+        vmReadOptimisticUntil = Date.now() + 5000;
         const r = await api('voice_vm_delete', { id: 'all' });
         if (r && r.ok) applyFreshVoiceData(r);
+        lastVmUnread = 0;
         updateHubBadgesLive();
         toast('已清空全部语音留言');
         await pollStatus(false);
@@ -3470,8 +3487,12 @@
       };
       document.querySelectorAll('.vc-vm-del-btn').forEach(btn => {
         btn.onclick = async () => {
+          vmReadOptimisticUntil = Date.now() + 5000;
           const r = await api('voice_vm_delete', { id: btn.dataset.vmid });
-          if (r && r.ok) applyFreshVoiceData(r);
+          if (r && r.ok) {
+            applyFreshVoiceData(r);
+            lastVmUnread = Number(r.vm_unread || 0);
+          }
           updateHubBadgesLive();
           toast('已删除该条留言');
           await pollStatus(false);
@@ -3486,21 +3507,45 @@
           if (aud.dataset.unread === '1') {
             aud.dataset.unread = '0';
             const id = aud.dataset.vmid;
-            const b = document.querySelector(`.vm-badge-el[data-vmid="${CSS.escape ? CSS.escape(id) : id}"]`);
+            const selId = CSS.escape ? CSS.escape(id) : id;
+            const card = aud.closest('.vm-card-el') || document.querySelector(`.vm-card-el[data-vmid="${selId}"]`);
+            if (card) card.style.borderColor = 'rgba(148,163,184,0.14)';
+            const b = document.querySelector(`.vm-badge-el[data-vmid="${selId}"]`);
             if (b) {
               b.className = 'badge b-gray vm-badge-el';
               b.textContent = '已读';
             }
+            const markItemRead = (arr) => {
+              if (!Array.isArray(arr)) return;
+              for (let i = 0; i < arr.length; i++) {
+                if (arr[i] && arr[i].id === id) {
+                  arr[i].read = true;
+                  if ('unread' in arr[i]) arr[i].unread = false;
+                }
+              }
+            };
+            if (voiceData) markItemRead(voiceData.voicemails);
+            if (state && state.voice) markItemRead(state.voice.voicemails);
             const nextUnread = Math.max(0, Number(getMergedVoice().vm_unread || 1) - 1);
             if (voiceData) voiceData.vm_unread = nextUnread;
             if (state && state.voice) state.voice.vm_unread = nextUnread;
             voiceDataTs = Date.now();
+            vmReadOptimisticUntil = voiceDataTs + 5000;
             lastVmUnread = nextUnread;
+            if (nextUnread === 0) {
+              const raBtn = document.getElementById('vc-vm-readall');
+              if (raBtn) raBtn.remove();
+            }
             updateHubBadgesLive();
             const r = await api('voice_vm_read', { id }).catch(() => null);
             if (r && r.ok) {
+              vmReadOptimisticUntil = Date.now() + 5000;
               applyFreshVoiceData(r);
               lastVmUnread = Number(r.vm_unread || 0);
+              if (lastVmUnread === 0) {
+                const raBtn = document.getElementById('vc-vm-readall');
+                if (raBtn) raBtn.remove();
+              }
               updateHubBadgesLive();
             }
           }
