@@ -12,6 +12,8 @@ const SCR_SMS_CACHE = '/tmp/u60-scr-sms.json';
 const LOCK_STATE    = '/data/openwrt-custom/state/modem-lock.json';
 const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
+const SMS_ARCH_FILE = '/data/openwrt-custom/state/sms-archive.json';
+const SMS_ARCH_LOCK = '/tmp/u60-sms-archive.lock';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const APN_CFG       = '/data/openwrt-custom/state/apn-cfg.json';
 const PLMN_JOB      = '/tmp/u60-plmn-select.json';
@@ -733,17 +735,70 @@ function save_scr_sms_cache(obj) {
 	fs.rename(tmp, SCR_SMS_CACHE);
 }
 
+function load_sms_archive() {
+	let j = safe_json(fs.readfile(SMS_ARCH_FILE), null);
+	if (!j || type(j) != 'object')
+		return { next_seq: 1, messages: [] };
+	let seq = int(j.next_seq || 1, 10);
+	let msgs = (type(j.messages) == 'array') ? j.messages : [];
+	for (let m in msgs) {
+		if (m && type(m.id) == 'string' && substr(m.id, 0, 5) == 'arch:') {
+			let n = int(substr(m.id, 5), 10);
+			if (n >= seq) seq = n + 1;
+		}
+	}
+	return { next_seq: seq, messages: msgs };
+}
+
+function save_sms_archive(arch_obj) {
+	fs.mkdir('/data/openwrt-custom/state');
+	let msgs = arch_obj.messages || [];
+	if (length(msgs) > 300) {
+		sort(msgs, (a, b) => ((b.time || '') > (a.time || '')) ? 1 : (((b.time || '') < (a.time || '')) ? -1 : 0));
+		msgs = slice(msgs, 0, 300);
+		arch_obj.messages = msgs;
+	}
+	let tmp = `${SMS_ARCH_FILE}.tmp.${MY_PID}`;
+	let f = fs.open(tmp, 'w', 0600);
+	if (!f) return false;
+	let payload = sprintf('%J\n', { next_seq: int(arch_obj.next_seq || 1, 10), messages: msgs });
+	let wrote = f.write(payload);
+	let closed = f.close();
+	if (wrote != length(payload) || !closed) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return fs.rename(tmp, SMS_ARCH_FILE) == true;
+}
+
+function sms_fp(m) {
+	return `${m.sender || ''}|${m.time || ''}|${m.text || ''}`;
+}
+
 function collect_sms_list() {
+	let alock = fs.open(SMS_ARCH_LOCK, 'a', 0600);
+	if (alock) alock.lock('x');
+
 	let raw_parts = [];
 	let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
-	for (let it in (rj.items || [])) {
-		if (it && it.pdu) {
-			let dec = decode_pdu_full(it.pdu, it.storage || 'nv', int(it.index || 0, 10));
-			if (dec) push(raw_parts, dec);
+	let raw_items = rj.items || [];
+	let nv_raw_indices = [];
+	let decoded_nv_set = {};
+	for (let it in raw_items) {
+		if (!it) continue;
+		let st_type = it.storage || 'nv';
+		let idx_num = int(it.index || 0, 10);
+		if (st_type == 'nv') push(nv_raw_indices, idx_num);
+		if (it.pdu) {
+			let dec = decode_pdu_full(it.pdu, st_type, idx_num);
+			if (dec) {
+				push(raw_parts, dec);
+				if (st_type == 'nv') decoded_nv_set['' + idx_num] = true;
+			}
 		}
 	}
 	let groups = {};
-	let singles = [];
+	let live_msgs = [];
 	for (let pt in raw_parts) {
 		if (pt.part_total > 1 && pt.ref_id >= 0) {
 			let gk = `${pt.sender}_${pt.ref_id}_${pt.part_total}`;
@@ -755,7 +810,7 @@ function collect_sms_list() {
 			pt.ids = [pt.id];
 			pt.complete = true;
 			pt.code = extract_otp_code(pt.text);
-			push(singles, pt);
+			push(live_msgs, pt);
 		}
 	}
 	for (let gk in keys(groups)) {
@@ -767,12 +822,124 @@ function collect_sms_list() {
 		g.base.ids = g.ids;
 		g.base.complete = (length(keys(g.parts)) >= g.base.part_total);
 		g.base.code = extract_otp_code(full_txt);
-		push(singles, g.base);
+		push(live_msgs, g.base);
 	}
-	sort(singles, (a, b) => (b.time > a.time) ? 1 : ((b.time < a.time) ? -1 : (b.index - a.index)));
+
 	let read_arr = load_sms_read_arr();
+	let arch = load_sms_archive();
+	let arch_fps = {};
+	for (let am in arch.messages) {
+		if (am) arch_fps[sms_fp(am)] = am;
+	}
+
+	/* Qualcomm SDX75 WMS NV ("ME") holds only 50 raw PDU fragments total; once 50/50 is reached,
+	 * the baseband rejects all incoming SMS with RP-ERROR (22: Memory Capacity Exceeded).
+	 * Whenever NV raw usage reaches >= 28 slots, losslessly archive the oldest complete NV messages
+	 * to /data/openwrt-custom/state/sms-archive.json first, then free NV slots down to <= 16. */
+	let nv_raw_cnt = length(nv_raw_indices);
+	if (nv_raw_cnt >= 28) {
+		let evict_cands = [];
+		for (let m in live_msgs) {
+			if (!m.complete) continue;
+			let all_nv = (length(m.ids || []) > 0);
+			for (let cid in (m.ids || [])) {
+				if (substr(cid, 0, 3) != 'nv:') all_nv = false;
+			}
+			if (all_nv) push(evict_cands, m);
+		}
+		// Sort oldest-first for FIFO offload
+		sort(evict_cands, (a, b) => (a.time < b.time) ? -1 : ((a.time > b.time) ? 1 : (a.index - b.index)));
+
+		let to_offload = [];
+		let projected = nv_raw_cnt;
+		for (let m in evict_cands) {
+			if (projected <= 16) break;
+			let was_read = is_sms_obj_read(m, read_arr);
+			let fp = sms_fp(m);
+			let entry = arch_fps[fp];
+			if (!entry) {
+				let aid = `arch:${arch.next_seq++}`;
+				entry = {
+					id: aid,
+					ids: [aid],
+					storage: 'arch',
+					index: int(substr(aid, 5), 10),
+					sender: m.sender || '',
+					time: m.time || '',
+					text: m.text || '',
+					code: m.code || extract_otp_code(m.text || ''),
+					complete: true
+				};
+				push(arch.messages, entry);
+				arch_fps[fp] = entry;
+			}
+			if (was_read) {
+				push(read_arr, make_sms_key(entry.id, entry.time));
+				push(read_arr, `sms:${entry.id}`);
+			}
+			push(to_offload, { msg: m, arch_entry: entry });
+			projected -= length(m.ids || []);
+		}
+
+		if (length(to_offload) > 0 && save_sms_archive(arch)) {
+			write_lines_arr(SMS_READ_FILE, read_arr, 384);
+			let offloaded_ids = {};
+			for (let item in to_offload) {
+				let all_del_ok = true;
+				for (let cid in (item.msg.ids || [])) {
+					let p = split(cid, ':');
+					if (length(p) == 2 && p[0] == 'nv') {
+						let dj = safe_json(sh(`/usr/sbin/u60-nas-ctl sms-delete nv '${int(p[1], 10)}'`), {});
+						if (dj.ok === false) all_del_ok = false;
+						else nv_raw_cnt--;
+					}
+				}
+				if (all_del_ok) {
+					offloaded_ids[item.msg.id] = true;
+				}
+			}
+			live_msgs = filter(live_msgs, m => !offloaded_ids[m.id]);
+		}
+
+		// Emergency safety valve: if NV still has >= 38 raw slots occupied by undecodable binary PDUs, free oldest undecoded indices
+		if (nv_raw_cnt >= 38) {
+			sort(nv_raw_indices, (a, b) => a - b);
+			for (let ridx in nv_raw_indices) {
+				if (nv_raw_cnt <= 24) break;
+				if (!decoded_nv_set['' + ridx]) {
+					let dj = safe_json(sh(`/usr/sbin/u60-nas-ctl sms-delete nv '${ridx}'`), {});
+					if (dj.ok !== false) nv_raw_cnt--;
+				}
+			}
+		}
+	}
+
+	let live_fps = {};
+	let singles = [];
+	for (let m in live_msgs) {
+		live_fps[sms_fp(m)] = true;
+		push(singles, m);
+	}
+	for (let am in (arch.messages || [])) {
+		if (!am || live_fps[sms_fp(am)]) continue;
+		push(singles, {
+			id: am.id,
+			ids: [am.id],
+			storage: 'arch',
+			index: int(am.index || 0, 10),
+			sender: am.sender || '',
+			time: am.time || '',
+			text: am.text || '',
+			code: am.code || extract_otp_code(am.text || ''),
+			complete: true
+		});
+	}
+
+	if (alock) alock.close();
+
+	sort(singles, (a, b) => (b.time > a.time) ? 1 : ((b.time < a.time) ? -1 : (b.index - a.index)));
 	let unread_count = annotate_sms_read(singles, read_arr);
-	let res = { ok: true, count: length(singles), unread_count, messages: singles };
+	let res = { ok: true, count: length(singles), unread_count, messages: singles, nv_slots_used: nv_raw_cnt };
 	save_scr_sms_cache(res);
 	return res;
 }
@@ -792,7 +959,7 @@ function parse_sms_target_token(tok, opt_time) {
 		return { id: '0', time: substr(tok, 8) };
 	if (substr(tok, 0, 4) == 'sms:') {
 		let rest = substr(tok, 4);
-		let pm = match(rest, /^((uim|nv):[0-9]+|[0-9]+)(:(.+))?$/);
+		let pm = match(rest, /^((uim|nv|arch):[0-9]+|[0-9]+)(:(.+))?$/);
 		if (pm) return { id: pm[1], time: pm[4] || opt_time || '' };
 	}
 	return { id: tok, time: opt_time || '' };
@@ -1970,17 +2137,49 @@ if (cmd == 'signaling') {
 	}
 	print(sprintf('%J\n', { ok, parts: length(pdus), qmi_error: last_err, error: ok ? '' : `短信发送失败 (QMI 错误码 ${last_err})` }));
 } else if (cmd == 'sms-delete') {
-	let target = ARGV[1] || '';
-	let ids = split(target, ',');
+	let target = trim(ARGV[1] || '');
 	let del_prefixes = [];
-	for (let item in ids) {
-		let p = split(trim(item), ':');
-		if (length(p) == 2 && (p[0] == 'uim' || p[0] == 'nv') && match(p[1], /^[0-9]+$/)) {
-			let idx_n = int(p[1], 10);
-			let cid = `${p[0]}:${idx_n}`;
-			sh(`/usr/sbin/u60-nas-ctl sms-delete '${p[0]}' '${idx_n}'`);
-			push(del_prefixes, `sms:${cid}`);
+	let del_arch_ids = {};
+	let clear_all_arch = (target == 'all' || target == '*');
+	if (clear_all_arch) {
+		let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
+		for (let it in (rj.items || [])) {
+			if (it && (it.storage == 'uim' || it.storage == 'nv')) {
+				let idx_n = int(it.index || 0, 10);
+				sh(`/usr/sbin/u60-nas-ctl sms-delete '${it.storage}' '${idx_n}'`);
+				push(del_prefixes, `sms:${it.storage}:${idx_n}`);
+			}
 		}
+	} else {
+		let ids = split(target, ',');
+		for (let item in ids) {
+			let p = split(trim(item), ':');
+			if (length(p) == 2 && (p[0] == 'uim' || p[0] == 'nv') && match(p[1], /^[0-9]+$/)) {
+				let idx_n = int(p[1], 10);
+				let cid = `${p[0]}:${idx_n}`;
+				sh(`/usr/sbin/u60-nas-ctl sms-delete '${p[0]}' '${idx_n}'`);
+				push(del_prefixes, `sms:${cid}`);
+			} else if (length(p) == 2 && p[0] == 'arch' && match(p[1], /^[0-9]+$/)) {
+				let cid = `arch:${int(p[1], 10)}`;
+				del_arch_ids[cid] = true;
+				push(del_prefixes, `sms:${cid}`);
+			}
+		}
+	}
+	if (clear_all_arch || length(keys(del_arch_ids)) > 0) {
+		let alock = fs.open(SMS_ARCH_LOCK, 'a', 0600);
+		if (alock) alock.lock('x');
+		let arch = load_sms_archive();
+		if (clear_all_arch) {
+			for (let am in (arch.messages || [])) {
+				if (am && am.id) push(del_prefixes, `sms:${am.id}`);
+			}
+			arch.messages = [];
+		} else {
+			arch.messages = filter(arch.messages || [], am => !(am && del_arch_ids[am.id]));
+		}
+		save_sms_archive(arch);
+		if (alock) alock.close();
 	}
 	if (length(del_prefixes) > 0) {
 		let keep_fn = (k) => {
@@ -1991,7 +2190,7 @@ if (cmd == 'signaling') {
 			return true;
 		};
 		if (fs.stat(SMS_READ_FILE))
-			write_lines_arr(SMS_READ_FILE, filter(read_lines_arr(SMS_READ_FILE), keep_fn), 256);
+			write_lines_arr(SMS_READ_FILE, filter(read_lines_arr(SMS_READ_FILE), keep_fn), 384);
 		if (fs.stat(DISM_FILE))
 			write_lines_arr(DISM_FILE, filter(read_lines_arr(DISM_FILE), keep_fn), 128);
 	}
