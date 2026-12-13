@@ -167,9 +167,10 @@ killall urngd 2>/dev/null || :
 #    CRITICAL: btpower.ko binds soc:bt_wcn7850 so all 5 WCN7851 RPMh regulators
 #    (smpb2/smpb4/smpb7/ldob15/ldob6) reach state_synced=1 for deep AOSS/CXSD/DDR sleep!
 KREL="$(uname -r 2>/dev/null || echo 5.15-perf)"
+KREL_BASE="${KREL%-patched}"
 insmod_ko() {
 	_ko="$1"
-	for _cand in "/lib/modules/$_ko" "/lib/modules/bt/$_ko" "/lib/modules/5.15-perf/$_ko" "/lib/modules/$KREL/$_ko" "/lib/modules/5.15-perf/extra/$_ko" "/lib/modules/$KREL/extra/$_ko"; do
+	for _cand in "/lib/modules/$_ko" "/lib/modules/bt/$_ko" "/lib/modules/5.15-perf/$_ko" "/lib/modules/$KREL/$_ko" "/lib/modules/$KREL_BASE/$_ko" "/lib/modules/5.15-perf/extra/$_ko" "/lib/modules/$KREL/extra/$_ko" "/lib/modules/$KREL_BASE/extra/$_ko"; do
 		if [ -f "$_cand" ]; then
 			insmod "$_cand" 2>/dev/null || :
 			return 0
