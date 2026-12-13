@@ -2,6 +2,7 @@
 # Early boot decision evaluator for ZTE U60 Pro (B31) Custom OpenWrt 25.12.6 takeover.
 # Invoked once per boot right after /etc overlay and /data are mounted at S03.
 set -u
+umask 022
 
 CUSTOM_BASE="/data/openwrt-custom"
 STATE_DIR="$CUSTOM_BASE/state"
