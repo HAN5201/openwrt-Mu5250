@@ -1402,18 +1402,33 @@ return view.extend({
 							'click': function() {
 								var unlockWait = (self.lastLock && self.lastLock.lte_locked) ? 4800 : 2500;
 								self.lockBusyUntil = Date.now() + unlockWait - 200;
-								toastInfo('正在解除物理小区锁定并恢复首选网络制式...', 3000);
-								return fs.exec('/usr/bin/u60-ctl', [ 'unlock-cell' ]).then(function() {
-									self.lastLock = null;
-									self.updateAll(false);
-									toastInfo('已解除全部物理小区锁定，正在刷新驻留状态', 3200);
+								toastInfo('正在发送解除物理小区锁定指令...', 3000);
+								return fs.exec('/usr/bin/u60-ctl', [ 'unlock-cell' ]).then(function(res) {
+									var raw = String((res && res.stdout) || '').trim();
+									var j = null;
+									try { j = raw ? JSON.parse(raw) : null; } catch (e) { j = null; }
+									var lteOk = !j || j.lte == null || (j.lte && j.lte.ok === true);
+									var nrOk  = !j || j.nr  == null || (j.nr  && j.nr.ok  === true);
+									if (!res || res.code !== 0 || !j || j.ok !== true || !lteOk || !nrOk) {
+										var msg = (j && j.error)
+											|| (!lteOk ? 'LTE 解锁未获确认' : '')
+											|| (!nrOk  ? '5G NR 解锁未获确认' : '')
+											|| String((res && res.stderr) || '').trim()
+											|| '未收到解除锁定确认';
+										throw new Error(msg);
+									}
+									toastInfo('已受理解除物理小区锁定指令，正在等待基带刷新驻留状态...', 3200);
 									window.setTimeout(function() {
 										self.lockBusyUntil = 0;
 										fs.exec('/usr/bin/u60-ctl', [ 'refresh' ]).finally(function() {
 											self.pollActive(false).then(function() { self.updateAll(true); });
 										});
 									}, unlockWait);
-								}).catch(function() { self.lockBusyUntil = 0; });
+								}).catch(function(err) {
+									self.lockBusyUntil = 0;
+									self.pollActive(false).then(function() { self.updateAll(false); });
+									ui.addNotification(null, E('p', '解除小区锁定失败：' + (err && err.message ? err.message : err)), 'warning');
+								});
 							}
 						}, [ '解除小区锁定' ])
 					])
