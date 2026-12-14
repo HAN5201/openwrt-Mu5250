@@ -26,8 +26,17 @@ if (writeApnProfile(cfg, token)) die('stale AT readback');
 apn='cmnet';
 if (apnProfilePlan({...cfg}, cfg).changed) die('redundant write');
 if (apnProfilePlan({mode:'auto',pdp_type:'IPV4V6'}, cfg).target.apn != 'ctnet') die('reset');
-token='changed';
-if (!apnProfilePlan({mode:'auto',pdp_type:'IPV4V6'},cfg).error) die('SIM guard');
+token='changed'; apn='3gnet';
+let swapped_cfg={mode:'auto',pdp_type:'IPV4V6'};
+let swapped=apnProfilePlan(swapped_cfg,cfg);
+if (swapped.error || swapped.target.apn!='3gnet' || swapped.changed || !swapped.config_changed || swapped_cfg.profile_restore)
+    die('SIM swap must drop stale restore without overwriting new SIM or locking out APN changes');
+slot='internal';
+let esim_cfg={mode:'manual',apn:'esim.apn',pdp_type:'IPV4V6'};
+let esim_plan=apnProfilePlan(esim_cfg,cfg);
+if (esim_plan.status!='session_only' || esim_cfg.profile_restore?.apn!='ctnet')
+    die('eSIM switch must use session_only while preserving external SIM restore state');
+slot='external'; token='test'; apn='cmnet';
 for (let kind in ['ims','emergency','none','default, ims']) {
     role=kind;
     if (apnProfilePlan(cfg,{}).status != 'session_only') die('reserved role');
