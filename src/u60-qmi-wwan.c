@@ -640,6 +640,16 @@ static void on_eth_ip_family_ready(QmiDevice *dev, GAsyncResult *res, AppCtx *ct
     if (ctx->apn && ctx->apn[0])
         qmi_message_wds_start_network_input_set_apn(in, ctx->apn, NULL);
 
+    /* Setting the client preference alone does not populate Start Network. */
+    if (!qmi_message_wds_start_network_input_set_ip_family_preference(in, (QmiWdsIpFamily)12, &err) ||
+        !qmi_message_wds_start_network_input_set_call_type(in, QMI_WDS_CALL_TYPE_EMBEDDED, &err)) {
+        g_printerr("u60-qmi-wwan: could not set Ethernet Start Network parameters: %s\n",
+                   err ? err->message : "unknown");
+        g_clear_error(&err);
+        qmi_message_wds_start_network_input_unref(in);
+        start_teardown(ctx, 1);
+        return;
+    }
     ctx->start_pending++;
     qmi_client_wds_start_network(ctx->wds4, in, 45, NULL,
                                  (GAsyncReadyCallback)on_v4_start_ready, ctx);
