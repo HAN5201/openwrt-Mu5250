@@ -570,9 +570,13 @@ static int zte_response_len(int rc, const uint8_t *resp, size_t size) {
     return (int)n;
 }
 
+static int zte_clear_zlog_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send);
+
 static int zte_arm_zlog_ids_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
                                 const uint16_t *ids, size_t count) {
     if (!ids || count == 0 || count > 64) return -1;
+    /* MPSS appends listeners. Never append if the reset failed. */
+    if (zte_clear_zlog_cli(cli, fn_send) != 0) return -1;
     uint8_t req[0x408];
     uint8_t resp[0x40c];
     memset(req, 0, sizeof(req));
@@ -615,11 +619,23 @@ static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync
 #endif
 #define SIG_CLIENT_ACTIVE  "/tmp/u60-signaling.active"
 
-static int open_capture_lock(void) {
+static int open_control_lock(const char *path) {
     struct stat st;
-    int fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
                     st.st_nlink != 1 || fchmod(fd, 0600))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int open_capture_lock(void) { return open_control_lock(SIG_CAPTURE_LOCK); }
+
+/* Both users of DIAG_CALLBACK_MODE must hold this lock until deinit. */
+static int lock_diag_callback(void) {
+    int fd = open_control_lock("/tmp/u60-diag-callback.lock");
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);
         return -1;
     }
@@ -632,7 +648,7 @@ static int zte_arm_ambr_if_idle(qmi_client_type cli, qmi_client_send_msg_sync_fn
     int fd = open_capture_lock();
     if (fd < 0) return -1;
     int rc;
-    if (flock(fd, LOCK_SH | LOCK_NB) == 0)
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
         rc = zte_arm_zlog_switch_cli(cli, fn_send);
     else
         rc = errno == EWOULDBLOCK ? 0 : -1;
@@ -1239,8 +1255,8 @@ static bool is_diag_router_running(void) {
     return found;
 }
 
-static bool is_diag_peer_active(void) {
-    if (access("/tmp/mbb_agm_server_ready", F_OK) == 0)
+static bool diag_peer_active(bool neighbors_only) {
+    if (!neighbors_only && access("/tmp/mbb_agm_server_ready", F_OK) == 0)
         return true;
     DIR *dp = opendir("/proc");
     if (!dp) return false;
@@ -1259,6 +1275,22 @@ static bool is_diag_peer_active(void) {
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (n <= 0) continue;
+        if (neighbors_only) {
+            /* Also handle an explicit musl loader before the executable. */
+            const char *prev = "";
+            for (char *arg = buf, *end; arg < buf + n; arg = end + 1) {
+                end = memchr(arg, 0, (size_t)(buf + n - arg));
+                if (!end) break;
+                if (!strcmp(prev, "u60-qmi-diag") && !strcmp(arg, "stream-neighbors")) {
+                    active = true;
+                    break;
+                }
+                const char *slash = strrchr(arg, '/');
+                prev = slash ? slash + 1 : arg;
+            }
+            if (active) break;
+            continue;
+        }
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == '\0') buf[i] = ' ';
         }
@@ -1307,7 +1339,7 @@ static void stop_diag_router_if_ours(bool we_started, pid_t pid) {
     if (!we_started || pid <= 0) return;
     /* NEVER kill diag-router if agm_server / csd_server / u60-voiced or another diag client is running,
      * otherwise agm_server's libdiag.so.1 loses its UNIX socket and spins 1 CPU core (25% total CPU)! */
-    if (is_diag_peer_active()) {
+    if (diag_peer_active(false)) {
         waitpid(pid, NULL, WNOHANG);
         return;
     }
@@ -3524,6 +3556,9 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
     for (int fd = 3; fd < 64; fd++)
         close(fd);
 
+    int callback_fd = lock_diag_callback();
+    if (callback_fd < 0) return 1;
+
     /* Reload recent cross-band / multi-band cells from prior session (up to 10 min retention) */
     seed_neighbors_from_json(out_json);
 
@@ -3615,6 +3650,7 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
         pSwitch(DIAG_NO_LOGGING_MODE, NULL);
         if (pDeInit) pDeInit();
     }
+    close(callback_fd);
     write_neighbors_json(out_json, false);
     stop_diag_router_if_ours(started_dr, dr_pid);
     return 0;
@@ -3622,7 +3658,9 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
 
 /* -------------------- 7b. 4G/5G RRC & NAS signalling capture via ZTE zlog -------------------- */
 #define SIG_ZLOG_MAX      0x3f8
-#define SIG_JOIN_MAX      (SIG_ZLOG_MAX * 7)
+/* DCI records are not constrained by the ZLOG transport's 1016-byte limit. */
+#define SIG_SEGMENT_MAX   4096u
+#define SIG_JOIN_MAX      (SIG_SEGMENT_MAX * 7)
 #define SIG_DEFAULT_LIMIT 2000
 #define SIG_DEDUP_RING    32
 
@@ -3639,7 +3677,7 @@ typedef struct {
 #define SIG_ASM_SLOTS 4
 
 typedef struct {
-    uint8_t parts[6][SIG_ZLOG_MAX];
+    uint8_t parts[6][SIG_SEGMENT_MAX];
     size_t part_len[6];
     uint32_t pci;
     uint32_t arfcn;
@@ -3857,8 +3895,18 @@ static SigAsmSlot *sig_asm_find_slot(SigAssembler *a, const SigParsed *p, bool c
     return dst;
 }
 
+static void sig_incomplete_segment(SigAsmSlot *s, SigParsed *p) {
+    p->incomplete_segments = true;
+    p->emit = true;
+    if (!p->truncated)
+        p->name = p->payload_len > SIG_SEGMENT_MAX ? "RRC OTA (segment overflow)"
+                                                  : "RRC OTA (incomplete segments)";
+    if (s) memset(s, 0, sizeof(*s));
+}
+
 static bool sig_store_segment(SigAssembler *a, const SigParsed *p) {
-    if (p->segment_id < 1 || p->segment_id > 6 || p->payload_len > SIG_ZLOG_MAX) return false;
+    if (p->segment_id < 1 || p->segment_id > 6 || !p->payload_len ||
+        p->payload_len > SIG_SEGMENT_MAX) return false;
     SigAsmSlot *s = sig_asm_find_slot(a, p, true);
     if (!s) return false;
     if (p->segment_id == 1) {
@@ -3874,51 +3922,28 @@ static bool sig_store_segment(SigAssembler *a, const SigParsed *p) {
 
 static void sig_join_segments(SigAssembler *a, SigParsed *p) {
     SigAsmSlot *s = sig_asm_find_slot(a, p, false);
-    if (!s) {
-        p->incomplete_segments = true;
-        p->seg_mask = 0;
-        p->missing_mask = 0x01;
-        p->name = "RRC OTA (incomplete segments)";
+    p->seg_mask = s ? s->seg_mask : 0;
+    uint8_t expected = 1;
+    while (expected < p->seg_mask) expected = (uint8_t)((expected << 1) | 1u);
+    p->missing_mask = (uint8_t)(expected & ~p->seg_mask);
+    if (!s || p->missing_mask || !p->payload_len || p->payload_len > SIG_SEGMENT_MAX) {
+        sig_incomplete_segment(s, p);
         return;
     }
-    int max_bit = -1;
-    uint8_t valid_mask = 0;
-    for (int i = 0; i < 6; i++) {
-        if ((s->seg_mask & (1u << i)) && s->part_len[i] > 0) {
-            valid_mask |= (uint8_t)(1u << i);
-            max_bit = i;
+    size_t pos = 0;
+    for (int i = 0; i < 6 && (s->seg_mask & (1u << i)); i++) {
+        size_t len = s->part_len[i];
+        if (!len || len > sizeof(s->parts[i]) || len > sizeof(a->joined) - p->payload_len - pos) {
+            sig_incomplete_segment(s, p);
+            p->name = "RRC OTA (reassembly overflow)";
+            return;
         }
+        memcpy(a->joined + pos, s->parts[i], len);
+        pos += len;
     }
-    if (max_bit < 0) {
-        p->incomplete_segments = true;
-        p->seg_mask = 0;
-        p->missing_mask = 0x01;
-        p->name = "RRC OTA (incomplete segments)";
-        memset(s, 0, sizeof(*s));
-        return;
-    }
-    uint8_t expected_mask = (uint8_t)((1u << (max_bit + 1)) - 1u);
-    uint8_t missing = (uint8_t)(expected_mask & ~valid_mask);
-    p->seg_mask = valid_mask;
-    p->missing_mask = missing;
-    if (missing != 0) {
-        p->incomplete_segments = true;
-        p->name = "RRC OTA (incomplete segments)";
-        memset(s, 0, sizeof(*s));
-        return;
-    }
-    size_t total = p->payload_len;
-    for (int i = 0; i <= max_bit; i++) total += s->part_len[i];
-    if (total > p->payload_len && total <= SIG_JOIN_MAX) {
-        size_t pos = 0;
-        for (int i = 0; i <= max_bit; i++) {
-            memcpy(a->joined + pos, s->parts[i], s->part_len[i]);
-            pos += s->part_len[i];
-        }
-        memcpy(a->joined + pos, p->payload, p->payload_len);
-        p->payload = a->joined;
-        p->payload_len = total;
-    }
+    memcpy(a->joined + pos, p->payload, p->payload_len);
+    p->payload = a->joined;
+    p->payload_len += pos;
     memset(s, 0, sizeof(*s));
 }
 
@@ -4003,15 +4028,21 @@ static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_l
         p->name = sig_rrc_name(p->rat, p->channel);
         p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
     }
-    if (p->truncated) {
-        p->name = "RRC OTA (truncated)";
-        /* Preserve unrelated concurrent multi-slot segment assembly state. */
-        return;
-    }
-    if (p->segment_id >= 1 && p->segment_id <= 6) {
-        if (sig_store_segment(assembler, p)) p->emit = false;
-    } else if (p->segment_id == 7) {
+    if (p->truncated) p->name = "RRC OTA (truncated)";
+    if (!p->segment_id) return;
+    if (!p->truncated && p->segment_id == 7) {
         sig_join_segments(assembler, p);
+    } else if (!p->truncated && sig_store_segment(assembler, p)) {
+        p->emit = false;
+    } else {
+        /* A rejected segment must not leave a prefix for a later final fragment. */
+        SigAsmSlot *s = sig_asm_find_slot(assembler, p, false);
+        p->seg_mask = s && p->segment_id != 1 ? s->seg_mask : 0;
+        if (p->segment_id >= 1 && p->segment_id <= 6) {
+            p->seg_mask &= (uint8_t)~(1u << (p->segment_id - 1));
+            p->missing_mask = (uint8_t)(((1u << p->segment_id) - 1u) & ~p->seg_mask);
+        }
+        sig_incomplete_segment(s, p);
     }
 }
 
@@ -4434,6 +4465,7 @@ typedef struct {
     bool dci_enabled;
     unsigned dci_records, ring_dropped, zlog_matched, zlog_missed;
     unsigned poll_p99_us, poll_max_us;
+    atomic_uint zlog_rearms;
 } SigCapture;
 
 /* A fresh, private inode for every publication. Never open or truncate the
@@ -4520,6 +4552,7 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
             cap->diag_enabled ? "true" : "false", cap->diag_shutdown_timeout ? "true" : "false");
     if (cap->diag_mask_raw_sent) fprintf(fp, ",\"diag_mask_raw_rc\":%d", cap->diag_mask_raw_rc);
     if (cap->diag_mask_hdlc_sent) fprintf(fp, ",\"diag_mask_hdlc_rc\":%d", cap->diag_mask_hdlc_rc);
+    fprintf(fp, ",\"zlog_rearms\":%u", atomic_load(&cap->zlog_rearms));
     fprintf(fp, ",\"diag_mask_acks\":%u,\"diag_mask_rejected\":%u", cap->diag_mask_acks, cap->diag_mask_rejected);
 #endif
     fprintf(fp, "}\n");
@@ -4692,6 +4725,7 @@ enum SigRawSlotKind {
     SIG_SLOT_ZLOG_RECORD = 0,
     SIG_SLOT_TRUNC_ERR   = 1,
     SIG_SLOT_DCI_RECORD  = 2,
+    SIG_SLOT_AUX_RECORD = 3,
 };
 
 typedef struct {
@@ -4711,6 +4745,7 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t not_empty;
     bool cond_inited;
+    clockid_t cond_clock;
     SigRawSlot *slots;
     size_t head;
     size_t count;
@@ -4730,10 +4765,14 @@ static bool sig_ring_init(SigRawRing *r, SigWakeState *wake) {
     r->slots = calloc(SIG_RAW_RING_CAP, sizeof(SigRawSlot));
     if (!r->slots) return false;
     pthread_mutex_init(&r->lock, NULL);
+    r->cond_clock = CLOCK_REALTIME;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {
-        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-        r->cond_inited = (pthread_cond_init(&r->not_empty, &attr) == 0);
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&r->not_empty, &attr) == 0) {
+            r->cond_inited = true;
+            r->cond_clock = CLOCK_MONOTONIC;
+        }
         pthread_condattr_destroy(&attr);
     }
     if (!r->cond_inited) r->cond_inited = (pthread_cond_init(&r->not_empty, NULL) == 0);
@@ -4771,6 +4810,11 @@ static bool sig_ring_push(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_
         memcpy(heap_buf, raw, len);
     }
     pthread_mutex_lock(&r->lock);
+    if (r->producer_done || atomic_load(&r->stop)) {
+        pthread_mutex_unlock(&r->lock);
+        free(heap_buf);
+        return false;
+    }
     if (r->count == SIG_RAW_RING_CAP) {
         r->dropped++;
         pthread_mutex_unlock(&r->lock);
@@ -4901,7 +4945,7 @@ typedef struct {
     SigRawRing *ring;
 } SigDciCtx;
 
-static SigDciCtx *g_sig_dci_ctx = NULL;
+static _Atomic(SigDciCtx *) g_sig_dci_ctx = NULL;
 
 static void sig_dci_evt_cb(unsigned char *buf, int len) {
     (void)buf;
@@ -4994,8 +5038,9 @@ static bool sig_dci_start(SigDciCtx *ctx, SigDiagLsmState *lsm, SigRawRing *ring
         return false;
     }
     uint8_t reg_buf[256] = {0}, sig_buf[128] = {0};
-    if (lsm->pRegDci(&ctx->client_id, reg_buf, 0, sig_buf, (void *)dci_noop_cb) != DIAG_DCI_NO_ERROR ||
-        lsm->pListDci(reg_buf) != DIAG_DCI_NO_ERROR) {
+    bool registered = lsm->pRegDci(&ctx->client_id, reg_buf, 0, sig_buf, (void *)dci_noop_cb) == DIAG_DCI_NO_ERROR;
+    if (!registered || lsm->pListDci(reg_buf) != DIAG_DCI_NO_ERROR) {
+        if (registered) lsm->pRelDci(&ctx->client_id);
         sig_diag_lsm_release(lsm);
         ctx->has_lsm_ref = false;
         pthread_mutex_destroy(&ctx->dedup_lock);
@@ -5062,6 +5107,8 @@ typedef struct {
     bool include_lte;
     atomic_uint hint_log_id;
     atomic_uint epoch;
+    bool filter_mode, want_nr, want_rrc, want_nas;
+    atomic_bool mask_ready;
     atomic_uint non_ambr_seq;
     atomic_ullong last_non_ambr_mono;
     SigWakeState *wake;
@@ -5092,6 +5139,10 @@ static const char *sig_diag_aux_layer(uint16_t log_id) {
 }
 
 static bool sig_diag_aux_id_valid(const SigDiagAuxCtx *ctx, uint16_t log_id) {
+    if (ctx && ctx->filter_mode) {
+        if ((log_id >> 8) == 0xB8 && !ctx->want_nr) return false;
+        if ((log_id == 0xB821 || log_id == 0xB0C0) ? !ctx->want_rrc : !ctx->want_nas) return false;
+    }
     switch (log_id) {
         case 0xB800: case 0xB801: case 0xB80A: case 0xB80B: case 0xB821:
             return true;
@@ -5250,7 +5301,10 @@ static uint16_t sig_diag_crc(const uint8_t *buf, size_t len);
 
 static void sig_diag_aux_handle_pkt(SigDiagAuxCtx *ctx, const uint8_t *f, size_t n) {
     if (n >= 16 && f[0] == 0x73 && get_le32(f + 4) == 3 && get_le32(f + 12) == 0x0b) {
-        if (get_le32(f + 8) == 0) ctx->mask_acks++;
+        if (get_le32(f + 8) == 0) {
+            ctx->mask_acks++;
+            atomic_store(&ctx->mask_ready, true);
+        }
         else ctx->mask_rejected++;
         return;
     }
@@ -5269,7 +5323,7 @@ static void sig_diag_aux_handle_pkt(SigDiagAuxCtx *ctx, const uint8_t *f, size_t
                 struct timespec rt;
                 clock_gettime(CLOCK_REALTIME, &rt);
                 uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-                sig_ring_push(ctx->ring, SIG_SLOT_DCI_RECORD, 0, log_id, 0, qts,
+                sig_ring_push(ctx->ring, SIG_SLOT_AUX_RECORD, 0, log_id, 0, qts,
                               monotonic_ms(), wall_ms, raw, item_len);
                 sig_wake_signal(ctx->wake, false);
             } else {
@@ -5328,6 +5382,10 @@ static int sig_diag_aux_cb(unsigned char *buf, int len, void *arg) {
     SigDiagAuxCtx *ctx = arg;
     if (!buf || len <= 0 || atomic_load(&ctx->stop)) return 0;
     pthread_mutex_lock(&ctx->lock);
+    if (atomic_load(&ctx->stop)) {
+        pthread_mutex_unlock(&ctx->lock);
+        return 0;
+    }
     ctx->callbacks++;
     if (!ctx->hdlc_seen && ctx->frame_len == 0 && !ctx->escaped && !ctx->overflow &&
         sig_diag_try_non_hdlc(ctx, buf, (size_t)len)) {
@@ -5426,7 +5484,11 @@ static void *sig_diag_aux_thread(void *arg) {
     int nitems = ctx->include_lte ? (int)(sizeof(all_items) / sizeof(all_items[0]))
                                   : (int)(sizeof(nr_items) / sizeof(nr_items[0]));
     uint8_t cmd[16 + 512];
-    int clen = sig_diag_build_logmask(cmd, 0x0B, 0x09ff, items, nitems);
+    uint16_t enabled[sizeof(all_items) / sizeof(all_items[0])];
+    int count = 0;
+    for (int i = 0; i < nitems; i++)
+        if (sig_diag_aux_id_valid(ctx, 0xB000 | items[i])) enabled[count++] = items[i];
+    int clen = sig_diag_build_logmask(cmd, 0x0B, 0x09ff, enabled, count);
     if (!atomic_load(&ctx->stop)) {
         int rc = lsm->pSendRaw(0, cmd, clen);
         pthread_mutex_lock(&ctx->lock);
@@ -5450,6 +5512,26 @@ release_lsm:
     return NULL;
 }
 
+/* Wait for at least one complete post-grace poll. A batch is one event. */
+typedef struct { unsigned seen, misses; uint64_t grace_since; } SigSentinel;
+static bool sig_sentinel_due(SigSentinel *s, unsigned seq, uint64_t aux,
+                             uint64_t last_nr, uint64_t poll_start, uint64_t last_arm,
+                             bool fresh) {
+    if (fresh || aux < last_nr + 600ULL || aux <= last_arm) {
+        *s = (SigSentinel){ .seen = seq };
+        return false;
+    }
+    if (seq == s->seen) return false;
+    /* Anchor to the first outstanding hint. A continuous stream of hints
+     * must not keep sliding the deadline when the global slot is stuck. */
+    if (!s->grace_since) s->grace_since = aux;
+    if (poll_start < s->grace_since + 80ULL) return false;
+    s->grace_since = 0;
+    s->seen = seq;
+    if (++s->misses < 3 || poll_start < last_arm + 2000ULL) return false;
+    s->misses = 0;
+    return true;
+}
 #endif /* SIG_ENABLE_DIAG_AUX */
 
 static bool sig_source_enabled(const SigSource *src, bool want_nr, bool want_lte,
@@ -5480,6 +5562,7 @@ static void sig_publish_poll_stats(SigRawRing *ring, const uint32_t *samples, si
 
 #define SIG_ZLOG_RECENT_CAP 256
 #define SIG_DIAG_PEND_CAP   1024
+#define SIG_DIAG_BATCH_CAP  256
 
 typedef struct {
     uint16_t log_id;
@@ -5502,6 +5585,9 @@ typedef struct {
     bool want_nr, want_lte, want_nas, want_rrc;
 #ifdef SIG_ENABLE_DIAG_AUX
     SigDiagAuxCtx *aux_ctx;
+    SigDedupEntry cross_seen[SIG_DEDUP_RING];
+    size_t cross_pos;
+    uint8_t (*aux_prefix)[SIG_ZLOG_MAX];
 #endif
     unsigned fragments;
     unsigned errors;
@@ -5511,6 +5597,27 @@ typedef struct {
 } SigConsumerCtx;
 
 #ifdef SIG_ENABLE_DIAG_AUX
+static bool sig_cross_seen(SigConsumerCtx *c, const SigRawSlot *slot, const uint8_t *raw) {
+    size_t len = slot->len;
+    if (slot->kind == SIG_SLOT_ZLOG_RECORD && len == SIG_ZLOG_MAX && slot->qxdm_ts &&
+        sig_le16(raw) > len) {
+        /* Timestamp alone is not unique. The entire stored prefix, including
+         * the original length, must agree with an earlier full AUX record. */
+        for (size_t i = 0; i < SIG_DEDUP_RING; i++) {
+            const SigDedupEntry *e = &c->cross_seen[i];
+            if (e->log_id == slot->log_id && e->qxdm_ts == slot->qxdm_ts &&
+                e->rlen == sig_le16(raw) && !memcmp(c->aux_prefix[i], raw, len))
+                return true;
+        }
+    }
+    size_t pos = c->cross_pos;
+    if (sig_dedup_seen(c->cross_seen, &c->cross_pos, slot->log_id, slot->qxdm_ts, raw, len))
+        return true;
+    /* Only plaintext AUX can exceed the zlog ceiling in this cache. */
+    if (len > SIG_ZLOG_MAX) memcpy(c->aux_prefix[pos], raw, SIG_ZLOG_MAX);
+    return false;
+}
+
 static int sig_diag_zlog_match_score(uint16_t obs_id, uint16_t obs_len, uint64_t obs_mono,
                                      uint16_t z_id, uint16_t z_len, uint16_t z_decl_len, uint64_t z_mono) {
     if (obs_id != z_id) return -1;
@@ -5529,10 +5636,11 @@ static void sig_correlate_diag_pending(SigConsumerCtx *c,
                                        bool flush_all, const char **stop_reason) {
     if (!c->cap->diag_enabled || !c->aux_ctx) return;
 
-    SigDiagObservation batch[256];
+    /* Scratch storage follows the pending queue in the consumer allocation. */
+    SigDiagObservation *batch = pend + SIG_DIAG_PEND_CAP;
     size_t popped;
     do {
-        popped = sig_diag_aux_pop_batch(c->aux_ctx, c->cap, batch, sizeof(batch) / sizeof(batch[0]));
+        popped = sig_diag_aux_pop_batch(c->aux_ctx, c->cap, batch, SIG_DIAG_BATCH_CAP);
         for (size_t i = 0; i < popped; i++) {
             if (*pend_cnt >= SIG_DIAG_PEND_CAP) {
                 enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, &pend[0], true);
@@ -5543,7 +5651,7 @@ static void sig_correlate_diag_pending(SigConsumerCtx *c,
             }
             pend[(*pend_cnt)++] = batch[i];
         }
-    } while (popped == sizeof(batch) / sizeof(batch[0]));
+    } while (popped == SIG_DIAG_BATCH_CAP);
 
     uint64_t now_mono = monotonic_ms();
     size_t write_idx = 0;
@@ -5613,9 +5721,6 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     if (!src || !sig_source_enabled(src, c->want_nr, c->want_lte, c->want_nas, c->want_rrc))
         return true;
 
-    c->raw_bytes += rlen;
-    if (slot->kind == SIG_SLOT_DCI_RECORD) c->cap->dci_records++;
-
     uint16_t raw_decl_len = (rlen >= 2) ? sig_le16(raw) : (uint16_t)rlen;
     bool has_matched_diag = false;
     uint32_t matched_diag_seq = 0;
@@ -5651,11 +5756,21 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
             *recent_pos = (*recent_pos + 1) % SIG_ZLOG_RECENT_CAP;
         }
     }
+    /* Preserve ZLOG/secure correlation even when plaintext AUX arrived first.
+     * Suppress duplicate records before feeding the segment assembler. */
+    if (c->cap->diag_enabled && c->aux_ctx &&
+        (slot->kind == SIG_SLOT_AUX_RECORD || slot->kind == SIG_SLOT_ZLOG_RECORD) &&
+        sig_diag_aux_id_valid(c->aux_ctx, src->log_id) &&
+        sig_cross_seen(c, slot, raw))
+        return true;
 #else
     (void)recent;
     (void)recent_pos;
     (void)raw_decl_len;
 #endif
+
+    c->raw_bytes += rlen;
+    if (slot->kind == SIG_SLOT_DCI_RECORD) c->cap->dci_records++;
 
     SigParsed p;
     memset(&p, 0, sizeof(p));
@@ -5697,6 +5812,8 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     sig_hex_json(record, p.payload, p.payload_len);
     if (slot->kind == SIG_SLOT_DCI_RECORD)
         fprintf(record, ",\"source\":\"diag_dci\"");
+    else if (slot->kind == SIG_SLOT_AUX_RECORD)
+        fprintf(record, ",\"source\":\"diag_aux\"");
     if (has_matched_diag)
         fprintf(record, ",\"diag_seq\":%u,\"diag_matched\":true", matched_diag_seq);
     if (p.truncated)
@@ -5723,29 +5840,28 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
 
 static void *sig_consumer_thread(void *arg) {
     SigConsumerCtx *c = (SigConsumerCtx *)arg;
+    enum { BATCH_CAP = 64 };
+    SigRawSlot *batch = calloc(BATCH_CAP, sizeof(*batch));
     SigAssembler *nr_asm = calloc(1, sizeof(SigAssembler));
     SigAssembler *lte_asm = calloc(1, sizeof(SigAssembler));
     SigZlogRecent *recent = calloc(SIG_ZLOG_RECENT_CAP, sizeof(SigZlogRecent));
 #ifdef SIG_ENABLE_DIAG_AUX
-    SigDiagObservation *pend = calloc(SIG_DIAG_PEND_CAP, sizeof(SigDiagObservation));
+    SigDiagObservation *pend = calloc(SIG_DIAG_PEND_CAP + SIG_DIAG_BATCH_CAP, sizeof(*pend));
+    if (c->cap->diag_enabled) c->aux_prefix = calloc(SIG_DEDUP_RING, sizeof(*c->aux_prefix));
     size_t pend_cnt = 0;
 #endif
-    if (!nr_asm || !lte_asm || !recent
+    if (!batch || !nr_asm || !lte_asm || !recent
 #ifdef SIG_ENABLE_DIAG_AUX
-        || !pend
+        || !pend || (c->cap->diag_enabled && !c->aux_prefix)
 #endif
     ) {
-        free(nr_asm); free(lte_asm); free(recent);
-#ifdef SIG_ENABLE_DIAG_AUX
-        free(pend);
-#endif
         c->reason = "record_format_failed";
         c->errors++;
         c->cap->failed = true;
-        atomic_store(&c->ring->consumer_failed, true);
         snprintf(c->ring->consumer_reason, sizeof(c->ring->consumer_reason), "%s", c->reason);
+        atomic_store(&c->ring->consumer_failed, true);
         sig_wake_signal(c->ring->wake, false);
-        return NULL;
+        goto cleanup;
     }
 
     size_t recent_pos = 0;
@@ -5753,15 +5869,15 @@ static void *sig_consumer_thread(void *arg) {
     const char *stop_reason = "completed";
 
     for (;;) {
-        SigRawSlot batch[64];
         size_t nbatch = 0;
         bool done_flag = false;
 
         pthread_mutex_lock(&c->ring->lock);
-        while (c->ring->count == 0 && !c->ring->producer_done &&
-               !atomic_load(&c->ring->stop) && !g_stop) {
+        /* A stop request precedes producer teardown. Wait for its final signal
+         * rather than spinning or exiting before in-flight records arrive. */
+        while (c->ring->count == 0 && !c->ring->producer_done) {
             struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
+            clock_gettime(c->ring->cond_clock, &ts);
             ts.tv_nsec += 50000000L;
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
@@ -5778,7 +5894,7 @@ static void *sig_consumer_thread(void *arg) {
             }
         }
         c->cap->ring_dropped = c->ring->dropped;
-        while (nbatch < sizeof(batch) / sizeof(batch[0]) && c->ring->count > 0) {
+        while (nbatch < BATCH_CAP && c->ring->count > 0) {
             batch[nbatch++] = c->ring->slots[c->ring->head];
             c->ring->slots[c->ring->head].heap_data = NULL;
             c->ring->head = (c->ring->head + 1) % SIG_RAW_RING_CAP;
@@ -5787,9 +5903,10 @@ static void *sig_consumer_thread(void *arg) {
         done_flag = (c->ring->producer_done && c->ring->count == 0);
         pthread_mutex_unlock(&c->ring->lock);
 
+        /* The entire dequeued batch belongs to us, even on an early limit. */
+        bool keep_going = true;
         for (size_t i = 0; i < nbatch; i++) {
-            bool keep_going = true;
-            if (strcmp(stop_reason, "completed") == 0) {
+            if (keep_going) {
                 keep_going = sig_emit_consumer_slot(c, nr_asm, lte_asm, recent, &recent_pos,
 #ifdef SIG_ENABLE_DIAG_AUX
                                                     pend, &pend_cnt,
@@ -5798,7 +5915,6 @@ static void *sig_consumer_thread(void *arg) {
             }
             free(batch[i].heap_data);
             batch[i].heap_data = NULL;
-            if (!keep_going) break;
         }
 
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -5819,7 +5935,6 @@ static void *sig_consumer_thread(void *arg) {
 
         uint64_t now_mono = monotonic_ms();
         if (!c->cap->failed && now_mono - last_status >= 1000ULL) {
-            c->cap->ring_dropped = c->ring->dropped;
             c->cap->poll_p99_us = atomic_load(&c->ring->poll_p99_us);
             c->cap->poll_max_us = atomic_load(&c->ring->poll_max_us);
             unsigned tot_err = c->errors + atomic_load(&c->ring->poll_errors);
@@ -5839,10 +5954,13 @@ static void *sig_consumer_thread(void *arg) {
         }
     }
 
+cleanup:
+    free(batch);
     free(nr_asm);
     free(lte_asm);
     free(recent);
 #ifdef SIG_ENABLE_DIAG_AUX
+    free(c->aux_prefix);
     free(pend);
 #endif
     return NULL;
@@ -6012,10 +6130,9 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             return 1;
         }
         qmi_open = true;
-        /* Clear any leaked MPSS zlog listener nodes from earlier crashed runs before arming. */
-        zte_clear_zlog_cli(qmi.client, qmi.send);
         if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0) {
             cap.failed = true;
+            zte_arm_zlog_switch_cli(qmi.client, qmi.send);
             sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, 0, "zlog_arm_failed");
             close_qmi_service(&qmi);
             if (cap.dci_enabled) sig_dci_stop(&dci_ctx);
@@ -6093,12 +6210,13 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
 #ifdef SIG_ENABLE_DIAG_AUX
     const char *enable_aux = getenv("U60_SIGNALING_DIAG_AUX");
     const char *force_aux = getenv("U60_SIGNALING_FORCE_DIAG_AUX");
-    bool nbr_active = !(force_aux && strcmp(force_aux, "1") == 0) &&
-                      (access("/tmp/u60-nbr-active", F_OK) == 0);
+    bool force = force_aux && strcmp(force_aux, "1") == 0;
+    int callback_fd = -1;
     SigDiagAuxCtx *aux_ctx = &g_sig_diag_aux;
     pthread_t aux_tid;
     if (!cap.failed && !g_stop && enable_aux && strcmp(enable_aux, "1") == 0 &&
-        !nbr_active && (want_nr || !cap.dci_enabled)) {
+        (want_nr || !cap.dci_enabled) &&
+        (force || ((callback_fd = lock_diag_callback()) >= 0 && !diag_peer_active(true)))) {
         pthread_mutex_lock(&aux_ctx->lock);
         aux_ctx->head = aux_ctx->count = aux_ctx->seen_next = aux_ctx->seen_count = 0;
         aux_ctx->dropped = aux_ctx->callbacks = aux_ctx->valid_frames = 0;
@@ -6108,6 +6226,11 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         aux_ctx->frame_len = 0;
         aux_ctx->escaped = aux_ctx->overflow = aux_ctx->hdlc_seen = false;
         memset(aux_ctx->seen_hash, 0, sizeof(aux_ctx->seen_hash));
+        atomic_store(&aux_ctx->mask_ready, false);
+        aux_ctx->filter_mode = true;
+        aux_ctx->want_nr = want_nr;
+        aux_ctx->want_rrc = want_rrc;
+        aux_ctx->want_nas = want_nas;
         aux_ctx->include_lte = (want_lte && !cap.dci_enabled);
         atomic_store(&aux_ctx->hint_log_id, 0);
         atomic_store(&aux_ctx->epoch, 0);
@@ -6120,6 +6243,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         pthread_mutex_unlock(&aux_ctx->lock);
         cap.diag_enabled = pthread_create(&aux_tid, NULL, sig_diag_aux_thread, aux_ctx) == 0;
     }
+    if (!cap.diag_enabled && callback_fd >= 0) { close(callback_fd); callback_fd = -1; }
 #endif
 
     SigConsumerCtx cons_ctx;
@@ -6177,11 +6301,10 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     uint64_t last_stat_pub = started_mono;
     bool next_woken_ambr = false;
 #ifdef SIG_ENABLE_DIAG_AUX
-    unsigned sentinel_seen_seq = 0;
-    unsigned sentinel_miss_count = 0;
+    SigSentinel sentinel = {0};
 #endif
 
-    while (consumer_started && !g_stop && !cap.failed && !atomic_load(&ring.consumer_failed)) {
+    while (consumer_started && !g_stop && !atomic_load(&ring.consumer_failed)) {
         uint64_t now_mono = monotonic_ms();
         if (duration_sec > 0 && now_mono - started_mono >= (uint64_t)duration_sec * 1000ULL) {
             reason = "duration";
@@ -6201,37 +6324,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             sig_wake_wait_us(&wake, 50000, NULL);
             continue;
         }
-#ifdef SIG_ENABLE_DIAG_AUX
-        if (cap.diag_enabled) {
-            unsigned cur_seq = atomic_load(&aux_ctx->non_ambr_seq);
-            if (cur_seq != sentinel_seen_seq) {
-                uint64_t aux_mono = (uint64_t)atomic_load(&aux_ctx->last_non_ambr_mono);
-                /* Only count notifications well after last NR global zlog capture so
-                 * delayed diag-router (~200ms) batching echoes do not false-trigger rearm. */
-                if (aux_mono >= last_nr_global_zlog_mono + 600ULL) {
-                    sentinel_miss_count += (cur_seq - sentinel_seen_seq);
-                } else {
-                    sentinel_miss_count = 0;
-                }
-                sentinel_seen_seq = cur_seq;
-                if (sentinel_miss_count >= 3 && now_mono - last_rearm >= 2000ULL) {
-                    zte_clear_zlog_cli(qmi.client, qmi.send);
-                    if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0)
-                        atomic_fetch_add(&ring.poll_errors, 1);
-                    last_rearm = now_mono;
-                    sentinel_miss_count = 0;
-                }
-            }
-        } else
-#endif
-        if (now_mono - last_rearm >= 5000ULL &&
-            (last_fresh_mono == 0 || now_mono - last_fresh_mono >= 2000ULL)) {
-            zte_clear_zlog_cli(qmi.client, qmi.send);
-            if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0)
-                atomic_fetch_add(&ring.poll_errors, 1);
-            last_rearm = now_mono;
-        }
-
         bool fresh = false;
         bool had_err = false;
         struct timespec loop_t0;
@@ -6289,6 +6381,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             uint16_t actual_id = sig_le16(raw + 2);
             SigSource *src = sig_actual_source(sources, nsrc, actual_id, loop_queries[i].type);
             if (!src || !sig_source_enabled(src, want_nr, want_lte, want_nas, want_rrc)) continue;
+            if (cap.dci_enabled && !strcmp(src->rat, "LTE")) continue;
             if (src->last_len == rlen && memcmp(src->last_data, raw, rlen) == 0) continue;
             sig_prime_source(src, raw, rlen);
 
@@ -6300,7 +6393,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             if (strcmp(src->rat, "NR") == 0 && actual_id != 0xB800) {
                 last_nr_global_zlog_mono = recv_mono_ms;
 #ifdef SIG_ENABLE_DIAG_AUX
-                sentinel_miss_count = 0;
+                sentinel.misses = 0;
 #endif
             }
             struct timespec rt;
@@ -6321,6 +6414,27 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             poll_sample_pos = (poll_sample_pos + 1) % (sizeof(poll_samples) / sizeof(poll_samples[0]));
             if (poll_sample_count < sizeof(poll_samples) / sizeof(poll_samples[0])) poll_sample_count++;
             if (samp > poll_max_us) poll_max_us = samp;
+        }
+        if (!g_stop && !had_err && !atomic_load(&ring.consumer_failed)) {
+            bool rearm;
+#ifdef SIG_ENABLE_DIAG_AUX
+            if (want_nr && cap.diag_enabled && atomic_load(&aux_ctx->mask_ready)) {
+                unsigned seq = atomic_load(&aux_ctx->non_ambr_seq);
+                uint64_t aux = atomic_load(&aux_ctx->last_non_ambr_mono);
+                rearm = sig_sentinel_due(&sentinel, seq, aux, last_nr_global_zlog_mono,
+                                         now_mono, last_rearm, fresh);
+            } else
+#endif
+            {
+                rearm = !fresh && now_mono >= last_rearm + 5000ULL &&
+                        (!last_fresh_mono || now_mono >= last_fresh_mono + 2000ULL);
+            }
+            if (rearm) {
+                atomic_fetch_add(&cap.zlog_rearms, 1);
+                if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0)
+                    atomic_fetch_add(&ring.poll_errors, 1);
+                last_rearm = monotonic_ms();
+            }
         }
         if (!g_stop && !fresh && !atomic_load(&ring.consumer_failed)) {
             if (had_err) {
@@ -6349,6 +6463,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
 
     sig_publish_poll_stats(&ring, poll_samples, poll_sample_count, poll_max_us);
     atomic_store(&ring.stop, true);
+    bool shutdown_timeout = false;
     if (g_stop && strcmp(reason, "completed") == 0) reason = "stopped";
 
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -6357,7 +6472,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_sec += 2;
-        cap.diag_shutdown_timeout = pthread_timedjoin_np(aux_tid, NULL, &until) != 0;
+        shutdown_timeout = pthread_timedjoin_np(aux_tid, NULL, &until) != 0;
         if (pthread_mutex_trylock(&aux_ctx->lock) == 0) {
             aux_ctx->wake = NULL;
             aux_ctx->ring = NULL;
@@ -6365,7 +6480,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 #endif
-    if (cap.dci_enabled) sig_dci_stop(&dci_ctx);
+    if (cap.dci_enabled && !shutdown_timeout) sig_dci_stop(&dci_ctx);
 
     if (consumer_started) {
         pthread_mutex_lock(&ring.lock);
@@ -6392,19 +6507,36 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     }
 #endif
 
+    cap.diag_shutdown_timeout = shutdown_timeout;
+    if (shutdown_timeout) { cap.failed = true; errors++; reason = "diag_shutdown_timeout"; }
+    pthread_mutex_lock(&ring.lock);
     cap.ring_dropped = ring.dropped;
+    pthread_mutex_unlock(&ring.lock);
     cap.poll_p99_us = atomic_load(&ring.poll_p99_us);
     cap.poll_max_us = atomic_load(&ring.poll_max_us);
 
     if (fclose(out) != 0) { reason = "output_write_failed"; errors++; cap.failed = true; }
     if (qmi_open) {
-        zte_clear_zlog_cli(qmi.client, qmi.send);
-        zte_arm_zlog_switch_cli(qmi.client, qmi.send);
+        if (zte_arm_zlog_switch_cli(qmi.client, qmi.send) != 0) {
+            if (!cap.failed) reason = "ambr_restore_failed";
+            errors++;
+            cap.failed = true;
+        }
         close_qmi_service(&qmi);
     }
     if (!sig_write_status(&cap, status_json, false, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, reason)) {
         reason = "status_write_failed"; cap.failed = true;
     }
+    if (shutdown_timeout) {
+        /* Live vendor threads may still reference this stack. Do not return,
+         * run library destructors or destroy their synchronization objects. */
+        puts("{\"ok\":false,\"error\":\"diag_shutdown_timeout\"}");
+        fflush(stdout);
+        _Exit(1);
+    }
+#ifdef SIG_ENABLE_DIAG_AUX
+    if (callback_fd >= 0) close(callback_fd);
+#endif
     sig_ring_destroy(&ring);
     sig_wake_destroy(&wake);
     flock(lock_fd, LOCK_UN);

@@ -291,7 +291,7 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
     p10[6] = 0xec; p10[7] = 0xb0; /* B0EC LTE EMM */
     p10[8] = 1;                   /* qxdm_ts */
     sig_diag_aux_cb(ext, sizeof(ext), ctx);
-    assert(ring.count == 1 && ring.slots[ring.head].kind == SIG_SLOT_DCI_RECORD);
+    assert(ring.count == 1 && ring.slots[ring.head].kind == SIG_SLOT_AUX_RECORD);
     assert(ring.slots[ring.head].log_id == 0xB0EC);
     ring.count = 0; ring.head = 0;
 
@@ -348,8 +348,243 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
     free(ctx);
 }
 
+static SigParsed parse_lte_part(SigAssembler *a, uint8_t *raw, uint8_t pci,
+                                uint8_t id, uint16_t len, bool truncated) {
+    const SigSource src = { .log_id = 0xB0C0, .rat = "LTE" };
+    const uint16_t rlen = 36 + len;
+    const uint16_t declared = len + truncated;
+    memset(raw, 0, 36);
+    raw[0] = (uint8_t)rlen; raw[1] = (uint8_t)(rlen >> 8);
+    raw[2] = 0xc0; raw[3] = 0xb0;
+    raw[12] = 30; raw[18] = pci; raw[26] = 9;
+    raw[31] = (uint8_t)declared; raw[32] = (uint8_t)(declared >> 8);
+    raw[35] = id;
+    memset(raw + 36, id, len);
+    SigParsed p = { .emit = true };
+    sig_parse_rrc(&src, raw, rlen, a, &p);
+    return p;
+}
+
+static void test_large_segments(void) {
+    SigAssembler *a = calloc(1, sizeof(*a));
+    assert(a);
+    uint8_t raw[36 + SIG_SEGMENT_MAX + 1];
+    SigParsed p;
+    for (unsigned i = 1; i <= 7; ++i) {
+        p = parse_lte_part(a, raw, 1, i, SIG_SEGMENT_MAX, false);
+        assert(p.emit == (i == 7) && !p.incomplete_segments && !p.truncated);
+    }
+    assert(p.seg_mask == 0x3f && !p.missing_mask && p.payload_len == SIG_JOIN_MAX);
+    for (size_t i = 0; i < p.payload_len; ++i)
+        assert(p.payload[i] == 1 + i / SIG_SEGMENT_MAX);
+
+    /* Reject invalid fragments without losing a second context or joining stale bytes. */
+    p = parse_lte_part(a, raw, 2, 1, 2000, false);
+    assert(!p.emit);
+    const struct { uint8_t id; uint16_t len; bool truncated; } bad[] = {
+        {1, SIG_SEGMENT_MAX + 1, false}, {2, SIG_SEGMENT_MAX + 1, false},
+        {7, SIG_SEGMENT_MAX + 1, false}, {2, 4, true}, {7, 4, true},
+        {2, 0, false}, {7, 0, false}, {8, 3, false}
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        p = parse_lte_part(a, raw, 1, 1, 1500, false);
+        assert(!p.emit);
+        p = parse_lte_part(a, raw, 1, bad[i].id, bad[i].len, bad[i].truncated);
+        assert(p.emit && p.incomplete_segments && p.truncated == bad[i].truncated);
+        if (bad[i].len > SIG_SEGMENT_MAX) assert(strstr(p.name, "segment overflow"));
+        assert(p.payload == raw + 36 && p.payload_len == bad[i].len);
+        p = parse_lte_part(a, raw, 1, 7, 3, false);
+        assert(p.emit && p.incomplete_segments && p.missing_mask == 1 && p.payload_len == 3);
+    }
+    p = parse_lte_part(a, raw, 2, 7, 1200, false);
+    assert(p.emit && !p.incomplete_segments && p.payload_len == 3200);
+    assert(p.payload[1999] == 1 && p.payload[2000] == 7);
+    p = parse_lte_part(a, raw, 1, 0, SIG_SEGMENT_MAX + 1, false);
+    assert(p.emit && !p.incomplete_segments && p.payload_len == SIG_SEGMENT_MAX + 1);
+    free(a);
+}
+
+static void test_consumer_extra(void) {
+    SigRawRing ring;
+    assert(sig_ring_init(&ring, NULL));
+    SigDiagAuxCtx *aux = calloc(1, sizeof(*aux));
+    assert(aux && pthread_mutex_init(&aux->lock, NULL) == 0);
+    aux->include_lte = true;
+    aux->ring = &ring;
+    static SigSource sources[] = {{ 0xB0EC, 0, "LTE", "EMM", "downlink", 0, {0} }};
+    SigCapture cap = { .id = "aux-lte", .capture_mode = "lte", .max_records = 4, .diag_enabled = true };
+    FILE *out = tmpfile();
+    assert(out);
+    SigConsumerCtx c = {
+        .ring = &ring, .cap = &cap, .sources = sources, .nsrc = 1, .out = out,
+        .want_lte = true, .want_nas = true, .aux_ctx = aux, .reason = "completed",
+    };
+    uint8_t pkt[23] = {0x10, 0, 19, 0, 19, 0, 0xec, 0xb0, 1};
+    pkt[20] = 7; pkt[21] = 0x42;
+    /* AUX first, including a repeated callback; then ZLOG first. */
+    sig_diag_aux_cb(pkt, sizeof(pkt), aux);
+    sig_diag_aux_cb(pkt, sizeof(pkt), aux);
+    assert(ring.slots[0].kind == SIG_SLOT_AUX_RECORD);
+    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 1, 1, 1, pkt + 4, 19));
+    pkt[8] = 2;
+    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB0EC, 0, 2, 2, 2, pkt + 4, 19));
+    sig_diag_aux_cb(pkt, sizeof(pkt), aux);
+    pkt[22] = 1; /* Same timestamp and length, different bytes. */
+    sig_diag_aux_cb(pkt, sizeof(pkt), aux);
+    assert(sig_ring_push(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, 2, 3, 3, pkt + 4, 19));
+    /* Record limit leaves heap payloads both inside the batch and on the ring.
+     * LeakSanitizer checks ownership of both groups after destruction. */
+    uint8_t large[SIG_ZLOG_MAX + 1] = {0};
+    for (unsigned i = 0; i < 65; i++)
+        assert(sig_ring_push(&ring, SIG_SLOT_DCI_RECORD, 0, 0xB0EC, 0, i, 4, 4, large, sizeof(large)));
+    ring.producer_done = true;
+    pthread_attr_t attr;
+    pthread_t tid;
+    assert(pthread_attr_init(&attr) == 0);
+    assert(pthread_attr_setstacksize(&attr, 64u * 1024u) == 0);
+    assert(pthread_create(&tid, &attr, sig_consumer_thread, &c) == 0);
+    pthread_attr_destroy(&attr);
+    assert(pthread_join(tid, NULL) == 0);
+    assert(!strcmp(c.reason, "record_limit") && !c.errors && !cap.failed);
+    assert(cap.count == 4 && cap.dci_records == 1 && c.raw_bytes == 4 * 19);
+    rewind(out);
+    char line[2048];
+    assert(fgets(line, sizeof(line), out) && strstr(line, "\"source\":\"diag_aux\""));
+    assert(fgets(line, sizeof(line), out) && !strstr(line, "\"source\":\"diag_"));
+    assert(fgets(line, sizeof(line), out) && strstr(line, "\"source\":\"diag_aux\""));
+    assert(fgets(line, sizeof(line), out) && strstr(line, "\"source\":\"diag_dci\""));
+    assert(!fgets(line, sizeof(line), out));
+    fclose(out);
+    sig_ring_destroy(&ring);
+    pthread_mutex_destroy(&aux->lock);
+    free(aux);
+}
+
+static unsigned arm_calls;
+static bool reject_reset;
+static int check_arm(qmi_client_type cli, unsigned id, void *req, unsigned n,
+                     void *resp, unsigned size, unsigned timeout) {
+    (void)cli; (void)timeout;
+    const uint8_t *b = req;
+    assert(id == 0x0d && n == 0x408 && size == 0x40c && b[0] == 0x12);
+    memset(resp, 0, size);
+    if (++arm_calls == 1) {
+        assert(b[8] == 0);
+        return reject_reset ? -1 : 0;
+    }
+    assert(arm_calls == 2 && b[8] == 2 && sig_le16(b + 9) == 0xB800 && sig_le16(b + 11) == 0xB0E2);
+    return 0;
+}
+
+static void test_arm(void) {
+    assert(zte_arm_zlog_switch_cli(NULL, check_arm) == 0 && arm_calls == 2);
+    arm_calls = 0;
+    reject_reset = true;
+    assert(zte_arm_zlog_switch_cli(NULL, check_arm) != 0 && arm_calls == 1);
+}
+
+static void test_large_dci(void) {
+    SigRawRing ring;
+    assert(sig_ring_init(&ring, NULL));
+    SigDciCtx dci = { .ring = &ring, .want_rrc = true, .active = true,
+                      .dedup_lock = PTHREAD_MUTEX_INITIALIZER };
+    uint8_t raw[36 + 2048] = {0};
+    raw[0] = (uint8_t)sizeof(raw); raw[1] = sizeof(raw) >> 8;
+    raw[2] = 0xc0; raw[3] = 0xb0; raw[4] = 1;
+    raw[12] = 30; raw[26] = 9; raw[32] = 8;
+    for (size_t i = 36; i < sizeof(raw); i++) raw[i] = (uint8_t)i;
+    g_sig_dci_ctx = &dci;
+    sig_dci_log_cb(raw, sizeof(raw));
+    sig_dci_log_cb(raw, sizeof(raw));
+    g_sig_dci_ctx = NULL;
+    assert(ring.count == 1 && ring.slots[0].heap_data);
+    assert(!memcmp(ring.slots[0].heap_data, raw, sizeof(raw)));
+    ring.producer_done = true;
+    SigSource src = { .log_id = 0xB0C0, .rat = "LTE", .layer = "RRC" };
+    SigCapture cap = { .id = "large-dci", .max_records = 10, .dci_enabled = true };
+    FILE *out = tmpfile();
+    assert(out);
+    SigConsumerCtx c = { .ring = &ring, .cap = &cap, .sources = &src, .nsrc = 1,
+                         .out = out, .want_lte = true, .want_rrc = true };
+    sig_consumer_thread(&c);
+    assert(cap.count == 1 && cap.dci_records == 1 && !cap.ring_dropped && !c.errors);
+    rewind(out);
+    char *line = NULL;
+    size_t size = 0;
+    assert(getline(&line, &size, out) > 0);
+    assert(strstr(line, "\"source\":\"diag_dci\"") && !strstr(line, "truncated"));
+    assert(strstr(line, "\"record_len\":2084,\"length\":2048"));
+    const char *payload = strstr(line, "\"payload_hex\":\"");
+    assert(payload);
+    payload += strlen("\"payload_hex\":\"");
+    assert(strcspn(payload, "\"") == 4096);
+    for (size_t i = 0; i < 2048; i++) {
+        unsigned byte;
+        assert(sscanf(payload + i * 2, "%2x", &byte) == 1 && byte == raw[36 + i]);
+    }
+    free(line);
+    fclose(out);
+    pthread_mutex_destroy(&dci.dedup_lock);
+    sig_ring_destroy(&ring);
+}
+
+static void test_cross_prefix(void) {
+    SigConsumerCtx c = {0};
+    c.aux_prefix = calloc(SIG_DEDUP_RING, sizeof(*c.aux_prefix));
+    assert(c.aux_prefix);
+    uint8_t raw[2048] = {0, 8, 0xc0, 0xb0, 1};
+    SigRawSlot slot = { .kind = SIG_SLOT_AUX_RECORD, .len = sizeof(raw),
+                        .log_id = 0xB0C0, .qxdm_ts = 1 };
+    assert(!sig_cross_seen(&c, &slot, raw));
+    slot.kind = SIG_SLOT_ZLOG_RECORD;
+    slot.len = SIG_ZLOG_MAX;
+    assert(sig_cross_seen(&c, &slot, raw));
+    raw[SIG_ZLOG_MAX - 1] = 1;
+    assert(!sig_cross_seen(&c, &slot, raw)); /* same time, distinct content */
+    slot.kind = SIG_SLOT_AUX_RECORD;
+    slot.len = sizeof(raw);
+    assert(!sig_cross_seen(&c, &slot, raw)); /* never discard a later full copy */
+    raw[4] = slot.qxdm_ts = 0;
+    assert(!sig_cross_seen(&c, &slot, raw));
+    slot.kind = SIG_SLOT_ZLOG_RECORD;
+    slot.len = SIG_ZLOG_MAX;
+    assert(!sig_cross_seen(&c, &slot, raw));
+    free(c.aux_prefix);
+}
+
+static void test_sentinel(void) {
+    SigSentinel s = {0};
+    assert(!sig_sentinel_due(&s, 3, 3000, 1, 3000, 1, false));
+    assert(!sig_sentinel_due(&s, 3, 3000, 1, 3079, 1, false));
+    assert(!s.misses && !s.seen);
+    assert(!sig_sentinel_due(&s, 3, 3000, 1, 3080, 1, false));
+    assert(!sig_sentinel_due(&s, 3, 3000, 1, 3180, 1, false));
+    assert(s.misses == 1);
+    assert(!sig_sentinel_due(&s, 6, 3200, 1, 3280, 1, true));
+    assert(!s.misses && s.seen == 6);
+    assert(!sig_sentinel_due(&s, 9, 3400, 3280, 3500, 1, false));
+    assert(!s.misses);
+    assert(!sig_sentinel_due(&s, 12, 4000, 3280, 4100, 1, false));
+    assert(!sig_sentinel_due(&s, 13, 4200, 3280, 4300, 1, false));
+    assert(sig_sentinel_due(&s, 17, 4400, 3280, 4500, 1, false));
+    /* New callbacks every 20 ms must not starve recovery indefinitely. */
+    for (unsigned i = 0; i < 15; i++) {
+        uint64_t now = 7000 + i * 20;
+        assert(sig_sentinel_due(&s, 18 + i, now, 3280, now, 4500, false) == (i == 14));
+    }
+    assert(!sig_sentinel_due(&s, 33, 8000, 3280, 8000, 4500, false));
+    assert(!sig_sentinel_due(&s, 34, 8060, 8060, 8060, 4500, true));
+    assert(!s.grace_since && !s.misses);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    test_arm();
+    test_large_dci();
+    test_cross_prefix();
+    test_sentinel();
+    test_large_segments();
+    test_consumer_extra();
     test_multi_slot_assembler();
     test_truncated_prefixes();
     test_diag_aux_and_correlation(argv[1], argv[2]);
