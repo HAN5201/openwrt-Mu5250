@@ -1825,6 +1825,11 @@
     }
   }
 
+  function nbrBlockedText(nd) {
+    if (nd && nd.busy) return '信令采集正在使用 DIAG 通道，结束后将自动恢复邻区测量';
+    return nd && nd.sweep_blocked ? '信令采集期间不可全频扫描' : '';
+  }
+
   function renderNbrListHtml(nd) {
     const allCells = (nd && nd.cells) || [];
     const cells = allCells.filter(c => {
@@ -1835,7 +1840,7 @@
     });
     if (!cells.length) {
       const msg = nbrStreaming
-        ? (nbrFilter === 'inter'
+        ? (nd && nd.busy ? '等待 DIAG 通道释放...' : nbrFilter === 'inter' && !(nd && nd.sweep_blocked)
             ? '连接态下基站未下发跨频段测量，点右上角「全频扫描」即可主动探测全频段异频小区'
             : '正在实时订阅 SDX75 多频段 QSH 测量流 (约 1 秒)...')
         : '实时扫描已暂停';
@@ -2167,7 +2172,8 @@
     }
 
     if (cellSub === 'nbr') {
-      const sweeping = !!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil);
+      const blocked = nbrBlockedText(nbrData);
+      const sweeping = !blocked && (!!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil));
       const lockBannerHtml = (cl.nr_locked || cl.lte_locked)
         ? `<div id="nbr-lock-banner" style="margin-bottom:10px;padding:8px 12px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.38);font-size:12px;color:#fcd34d;font-weight:600;">已锁定物理小区：${cl.nr_locked ? `5G NR PCI ${cl.nr_pci} · 频点 ${cl.nr_arfcn}` : `4G LTE PCI ${cl.lte_pci} · 频点 ${cl.lte_earfcn}`}</div>`
         : `<div id="nbr-lock-banner" style="display:none;"></div>`;
@@ -2176,11 +2182,11 @@
           <div class="row-between" style="margin-bottom:8px;align-items:flex-start;">
             <div>
               <h3 class="sec-title" style="margin:0;">邻区信号监测</h3>
-              <div class="muted" id="nbr-meta">实时测量（同频 / 异频 / 辅载波）</div>
+              <div class="muted" id="nbr-meta">${blocked || '实时测量（同频 / 异频 / 辅载波）'}</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-              <button class="btn-primary" style="padding:6px 10px;font-size:12px;" id="nbr-sweep-btn" ${sweeping ? 'disabled' : ''}>${sweeping ? '扫描中...' : '全频扫描'}</button>
-              <button class="btn-soft" style="padding:6px 10px;font-size:12px;" id="nbr-toggle-btn">${nbrStreaming ? '暂停' : '启动'}</button>
+              <button class="btn-primary" style="padding:6px 10px;font-size:12px;" id="nbr-sweep-btn" ${sweeping || blocked ? 'disabled' : ''}>${sweeping ? '扫描中...' : '全频扫描'}</button>
+              <button class="btn-soft" style="padding:6px 10px;font-size:12px;" id="nbr-toggle-btn" ${nbrStreaming && nbrData && nbrData.busy ? 'disabled' : ''}>${nbrStreaming ? '暂停' : '启动'}</button>
               <button class="btn-danger" style="padding:6px 10px;font-size:12px;" id="nbr-unlock-btn">解锁</button>
             </div>
           </div>
@@ -2204,8 +2210,15 @@
         nbrSweepOptimisticUntil = Date.now() + 4000;
         const sbtn = document.getElementById('nbr-sweep-btn');
         if (sbtn) { sbtn.disabled = true; sbtn.textContent = '扫描中...'; }
-        toast('已启动全频段扫描（约 12 秒），完成后自动恢复原制式');
-        await api('neighbors_sweep', {});
+        const r = await api('neighbors_sweep', {}).catch(() => null) || {};
+        if (r.ok && !r.busy) {
+          toast('已启动全频段扫描（约 12 秒），完成后自动恢复原制式');
+        } else {
+          nbrSweepOptimisticUntil = 0;
+          const busy = r.error === 'signaling_active' || r.busy;
+          if (sbtn) { sbtn.disabled = !!busy; sbtn.textContent = '全频扫描'; }
+          toast(busy ? '信令采集期间不可全频扫描' : '全频扫描启动失败');
+        }
         pollNeighborsOnce();
       };
       document.getElementById('nbr-toggle-btn').onclick = async () => {
@@ -4758,8 +4771,9 @@
     try {
       nbrData = await api('neighbors');
       if (curTab !== 'cell' || cellSub !== 'nbr') return;
-      if (nbrData && nbrData.sweeping) nbrSweepOptimisticUntil = 0;
-      const isSw = !!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil);
+      const blocked = nbrBlockedText(nbrData);
+      if (blocked || (nbrData && nbrData.sweeping)) nbrSweepOptimisticUntil = 0;
+      const isSw = !blocked && (!!(nbrData && nbrData.sweeping) || (Date.now() < nbrSweepOptimisticUntil));
       const box = document.getElementById('nbr-list');
       const meta = document.getElementById('nbr-meta');
       if (box && Date.now() >= nbrHoldUntil) {
@@ -4767,7 +4781,9 @@
         bindNbrLockBtns();
       }
       if (meta && nbrData) {
-        if (isSw) {
+        if (blocked) {
+          meta.textContent = blocked;
+        } else if (isSw) {
           meta.textContent = (nbrData && nbrData.sweep_step) || '正在启动全频段深度扫频...';
         } else {
           const ic = nbrData.inter_count ?? 0;
@@ -4778,8 +4794,10 @@
         }
       }
       const sbtn = document.getElementById('nbr-sweep-btn');
+      const toggle = document.getElementById('nbr-toggle-btn');
+      if (toggle && nbrData) toggle.disabled = nbrStreaming && !!nbrData.busy;
       if (sbtn && nbrData) {
-        sbtn.disabled = isSw;
+        sbtn.disabled = isSw || !!blocked;
         sbtn.textContent = isSw ? '扫描中...' : '全频扫描';
       }
       patchNbrLockBanner();

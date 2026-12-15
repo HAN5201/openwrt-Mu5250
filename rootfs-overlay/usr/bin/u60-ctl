@@ -22,6 +22,8 @@ const RAT_USER_SET   = '/data/openwrt-custom/state/nas-mode-user-set';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
 const SIG_JSONL         = '/tmp/u60-signaling.jsonl';
 const SIG_STATUS        = '/tmp/u60-signaling-status.json';
+const SIG_LOCK          = '/tmp/u60-signaling.lock';
+const DIAG_LOCK         = '/tmp/u60-diag-callback.lock';
 const SIG_ACTIVE        = '/tmp/u60-signaling.active';
 const SIG_LOG           = '/tmp/u60-signaling.log';
 const SIG_DECODER       = '/usr/libexec/u60-signaling-decode.py';
@@ -1123,6 +1125,20 @@ function sig_write_state(st) {
 	fs.rename(tmp, SIG_STATUS);
 }
 
+// Advisory only. The capture, neighbor and sweep workers acquire their own locks.
+function worker_locked(path) {
+	let fd = fs.open(path, 'r');
+	if (!fd) return false;
+	let busy = !fd.lock('sn');
+	fd.close();
+	return busy;
+}
+
+function sweep_running() {
+	let pid = int(fs.readfile('/tmp/u60-nbr-sweep.pid') || '0', 10);
+	return pid > 1 && index(fs.readfile(`/proc/${pid}/cmdline`) || '', 'u60-nbr-sweep.sh') >= 0;
+}
+
 function sig_process_running(pid) {
 	pid = int(pid || 0, 10);
 	if (pid <= 1) return false;
@@ -1268,6 +1284,10 @@ if (cmd == 'signaling') {
 		st.ok = true;
 		print(sprintf('%J\n', st));
 	} else if (action == 'start') {
+		if (sweep_running() && worker_locked(SIG_LOCK)) {
+			print('{"ok":false,"error":"neighbor_sweep_active"}\n');
+			exit(1);
+		}
 		let st = sig_state();
 		if (st.running) {
 			st.already_running = true;
@@ -1494,8 +1514,12 @@ if (cmd == 'signaling') {
 		print('{"ok":true,"streaming":false}\n');
 		exit(0);
 	}
-	fs.writefile(NBR_ACTIVE, '' + time());
 	let running = length(sh('pgrep -f "[u]60-qmi-diag stream-neighbors"')) > 0;
+	if (!running && worker_locked(DIAG_LOCK)) {
+		print('{"ok":true,"busy":true,"reason":"signaling_diag_active","streaming":false,"sweep_blocked":true,"cells":[]}\n');
+		exit(0);
+	}
+	fs.writefile(NBR_ACTIVE, '' + time());
 	if (!running) {
 		spawn_detached(`${QMI_DIAG} stream-neighbors ${NBR_JSON} ${NBR_ACTIVE} 45`, '/tmp/u60-nbr.log');
 		// Wait up to 1.2s on cold start so the very first call already returns live QSH cells!
@@ -1508,18 +1532,22 @@ if (cmd == 'signaling') {
 			}
 		}
 	}
-	let out = fs.readfile(NBR_JSON);
-	print((out && length(out) > 10) ? out : '{"ok":true,"streaming":true,"cells":[]}\n');
+	let out = safe_json_obj(fs.readfile(NBR_JSON));
+	if (!out.ok) out = { ok: true, streaming: false, cells: [] };
+	out.sweep_blocked = worker_locked(SIG_LOCK) && !sweep_running();
+	print(sprintf('%J\n', out));
 } else if (cmd == 'neighbors-sweep') {
-	fs.writefile(NBR_ACTIVE, '' + time());
-	let running = length(sh('pgrep -f "[u]60-qmi-diag stream-neighbors"')) > 0;
-	if (!running) {
-		spawn_detached(`${QMI_DIAG} stream-neighbors ${NBR_JSON} ${NBR_ACTIVE} 45`, '/tmp/u60-nbr.log');
+	if (worker_locked(SIG_LOCK) && !sweep_running()) {
+		print('{"ok":false,"busy":true,"error":"signaling_active"}\n');
+		exit(0);
 	}
-	let sweeping = length(sh('pgrep -f "[u]60-nbr-sweep.sh"')) > 0;
-	if (!sweeping) {
-		fs.writefile('/tmp/u60-nbr-sweep', '正在执行全频段扫描（约 12 秒）...\n');
+	if (!sweep_running()) {
 		spawn_detached('/usr/libexec/u60-nbr-sweep.sh', '/tmp/u60-nbr-sweep.log');
+		for (let i = 0; i < 10 && !sweep_running(); i++) sleep(50);
+		if (!sweep_running()) {
+			print('{"ok":false,"error":"sweep_start_failed"}\n');
+			exit(0);
+		}
 	}
 	print('{"ok":true,"sweeping":true}\n');
 } else if (cmd == 'set-sim') {

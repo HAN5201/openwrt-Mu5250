@@ -704,10 +704,9 @@ static bool ambr_prefer(const AmbrInfo *cand, unsigned slot, const AmbrInfo *bes
 }
 
 static int cmd_ambr(void) {
-    /* CRITICAL: req[10] is an unchecked internal index in SDX75 MPSS zte_srv (not a 3GPP
-     * PDU Session ID). Stock zte_topsw_data (0x26cd8/0x26d48/0x26df4) ONLY ever queries
-     * these exact 3 pairs; passing any other type (e.g. 3..15) causes out-of-bounds reads
-     * and MPSS memheap corruption / SSR crash loops! */
+    /* Only use the stock AMBR cache pairs below. req[10] is a modem-internal
+     * slot index, not a PDU Session ID; probing arbitrary indices is unsafe.
+     * The type-0 latest-record slot used by live signaling is not an AMBR cache. */
     static const struct { uint16_t id; uint8_t type; } slots[] = {
         {0xB800, 1}, {0xB800, 2}, {0xB0E2, 5}
     };
@@ -3413,9 +3412,9 @@ static void write_neighbors_json(const char *out_path, bool streaming_active) {
         }
     }
 
-    fprintf(fp, "{\"ok\":true,\"engine\":\"u60-qsh-multiband-v2\",\"streaming\":%s,"
+    fprintf(fp, "{\"ok\":true,\"engine\":\"u60-qsh-multiband-v2\",\"pid\":%d,\"streaming\":%s,"
                 "\"sweeping\":%s,\"sweep_step\":",
-            streaming_active ? "true" : "false",
+            (int)getpid(), streaming_active ? "true" : "false",
             sweeping ? "true" : "false");
     json_escape_str(fp, sweep_step);
     fprintf(fp, ",\"qsh_frames\":%llu,\"diag_bytes\":%llu,\"updated_ms\":%llu,"
@@ -4639,10 +4638,10 @@ static void sig_prime_source(SigSource *src, const uint8_t *raw, size_t raw_len)
     src->last_len = raw_len;
 }
 
-static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
-                           uint16_t log_id, uint64_t qxdm_ts, const uint8_t *raw, size_t rlen) {
+static bool sig_dedup_seen_cap(SigDedupEntry *ring, size_t capacity, size_t *ring_pos,
+                               uint16_t log_id, uint64_t qxdm_ts, const uint8_t *raw, size_t rlen) {
     uint32_t fnv = sig_fnv1a32(raw, rlen);
-    for (size_t i = 0; i < SIG_DEDUP_RING; i++) {
+    for (size_t i = 0; i < capacity; i++) {
         if (ring[i].log_id == log_id && ring[i].rlen == (uint16_t)rlen &&
             ring[i].qxdm_ts == qxdm_ts && ring[i].fnv32 == fnv)
             return true;
@@ -4651,14 +4650,36 @@ static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
     ring[*ring_pos].rlen = (uint16_t)rlen;
     ring[*ring_pos].qxdm_ts = qxdm_ts;
     ring[*ring_pos].fnv32 = fnv;
-    *ring_pos = (*ring_pos + 1) % SIG_DEDUP_RING;
+    *ring_pos = (*ring_pos + 1) % capacity;
     return false;
+}
+
+static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
+                           uint16_t log_id, uint64_t qxdm_ts, const uint8_t *raw, size_t rlen) {
+    return sig_dedup_seen_cap(ring, SIG_DEDUP_RING, ring_pos, log_id, qxdm_ts, raw, rlen);
+}
+
+/* Timed waits must use the clock actually selected for this condition. */
+static bool sig_cond_init(pthread_cond_t *cond, clockid_t *clock_id) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                  pthread_cond_init(cond, &attr) == 0;
+        pthread_condattr_destroy(&attr);
+        if (ok) {
+            *clock_id = CLOCK_MONOTONIC;
+            return true;
+        }
+    }
+    *clock_id = CLOCK_REALTIME;
+    return pthread_cond_init(cond, NULL) == 0;
 }
 
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     bool cond_inited;
+    clockid_t cond_clock;
     bool pending_wake;
     bool prefer_ambr;
 } SigWakeState;
@@ -4666,15 +4687,7 @@ typedef struct {
 static void sig_wake_init(SigWakeState *w) {
     memset(w, 0, sizeof(*w));
     pthread_mutex_init(&w->lock, NULL);
-    pthread_condattr_t attr;
-    if (pthread_condattr_init(&attr) == 0) {
-        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-        w->cond_inited = (pthread_cond_init(&w->cond, &attr) == 0);
-        pthread_condattr_destroy(&attr);
-    }
-    if (!w->cond_inited) {
-        w->cond_inited = (pthread_cond_init(&w->cond, NULL) == 0);
-    }
+    w->cond_inited = sig_cond_init(&w->cond, &w->cond_clock);
 }
 
 static void sig_wake_destroy(SigWakeState *w) {
@@ -4694,29 +4707,41 @@ static void sig_wake_signal(SigWakeState *w, bool prefer_ambr) {
 static bool sig_wake_wait_us(SigWakeState *w, unsigned usec, bool *prefer_ambr_out) {
     if (!w) { usleep(usec); return false; }
     pthread_mutex_lock(&w->lock);
-    if (w->pending_wake) {
-        w->pending_wake = false;
-        if (prefer_ambr_out) { *prefer_ambr_out = w->prefer_ambr; w->prefer_ambr = false; }
+    if (!w->pending_wake && usec && !w->cond_inited) {
         pthread_mutex_unlock(&w->lock);
-        return true;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += usec / 1000000u;
-    ts.tv_nsec += (long)(usec % 1000000u) * 1000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    int rc = 0;
-    while (!w->pending_wake && rc == 0 && w->cond_inited) {
-        rc = pthread_cond_timedwait(&w->cond, &w->lock, &ts);
+        usleep(usec);
+        pthread_mutex_lock(&w->lock);
+    } else if (!w->pending_wake && usec) {
+        struct timespec ts;
+        clock_gettime(w->cond_clock, &ts);
+        ts.tv_sec += usec / 1000000u;
+        ts.tv_nsec += (long)(usec % 1000000u) * 1000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        while (!w->pending_wake) {
+            if (pthread_cond_timedwait(&w->cond, &w->lock, &ts) != 0) break;
+        }
     }
     bool woken = w->pending_wake;
     w->pending_wake = false;
-    if (prefer_ambr_out) { *prefer_ambr_out = w->prefer_ambr; w->prefer_ambr = false; }
+    if (prefer_ambr_out) *prefer_ambr_out = w->prefer_ambr;
+    w->prefer_ambr = false;
     pthread_mutex_unlock(&w->lock);
     return woken;
+}
+
+static bool sig_in_burst(uint64_t now, uint64_t started, uint64_t last_fresh) {
+    return now - started < 500ULL || (last_fresh && now - last_fresh < 300ULL);
+}
+
+/* Consume delayed hints BEFORE the burst poll that services them, so they
+ * cannot buy another 300 ms at idle entry. Preserve any prior AMBR request.
+ * A callback arriving during this poll stays pending for the next one. */
+static void sig_wake_before_burst_poll(SigWakeState *w, bool *next_ambr) {
+    bool ambr = false;
+    if (sig_wake_wait_us(w, 0, &ambr) && ambr) *next_ambr = true;
 }
 
 #define SIG_RAW_RING_CAP 1024
@@ -4765,17 +4790,7 @@ static bool sig_ring_init(SigRawRing *r, SigWakeState *wake) {
     r->slots = calloc(SIG_RAW_RING_CAP, sizeof(SigRawSlot));
     if (!r->slots) return false;
     pthread_mutex_init(&r->lock, NULL);
-    r->cond_clock = CLOCK_REALTIME;
-    pthread_condattr_t attr;
-    if (pthread_condattr_init(&attr) == 0) {
-        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
-            pthread_cond_init(&r->not_empty, &attr) == 0) {
-            r->cond_inited = true;
-            r->cond_clock = CLOCK_MONOTONIC;
-        }
-        pthread_condattr_destroy(&attr);
-    }
-    if (!r->cond_inited) r->cond_inited = (pthread_cond_init(&r->not_empty, NULL) == 0);
+    r->cond_inited = sig_cond_init(&r->not_empty, &r->cond_clock);
     r->wake = wake;
     return true;
 }
@@ -5573,6 +5588,15 @@ typedef struct {
     bool matched;
 } SigZlogRecent;
 
+#ifdef SIG_ENABLE_DIAG_AUX
+#define SIG_CROSS_DEDUP_CAP 128
+typedef struct {
+    SigDedupEntry seen[SIG_CROSS_DEDUP_CAP];
+    uint8_t prefix[SIG_CROSS_DEDUP_CAP][SIG_ZLOG_MAX];
+    size_t pos;
+} SigCrossDedup;
+#endif
+
 typedef struct {
     SigRawRing *ring;
     SigCapture *cap;
@@ -5585,9 +5609,7 @@ typedef struct {
     bool want_nr, want_lte, want_nas, want_rrc;
 #ifdef SIG_ENABLE_DIAG_AUX
     SigDiagAuxCtx *aux_ctx;
-    SigDedupEntry cross_seen[SIG_DEDUP_RING];
-    size_t cross_pos;
-    uint8_t (*aux_prefix)[SIG_ZLOG_MAX];
+    SigCrossDedup *cross;
 #endif
     unsigned fragments;
     unsigned errors;
@@ -5598,23 +5620,25 @@ typedef struct {
 
 #ifdef SIG_ENABLE_DIAG_AUX
 static bool sig_cross_seen(SigConsumerCtx *c, const SigRawSlot *slot, const uint8_t *raw) {
+    SigCrossDedup *cross = c->cross;
     size_t len = slot->len;
     if (slot->kind == SIG_SLOT_ZLOG_RECORD && len == SIG_ZLOG_MAX && slot->qxdm_ts &&
         sig_le16(raw) > len) {
         /* Timestamp alone is not unique. The entire stored prefix, including
          * the original length, must agree with an earlier full AUX record. */
-        for (size_t i = 0; i < SIG_DEDUP_RING; i++) {
-            const SigDedupEntry *e = &c->cross_seen[i];
+        for (size_t i = 0; i < SIG_CROSS_DEDUP_CAP; i++) {
+            const SigDedupEntry *e = &cross->seen[i];
             if (e->log_id == slot->log_id && e->qxdm_ts == slot->qxdm_ts &&
-                e->rlen == sig_le16(raw) && !memcmp(c->aux_prefix[i], raw, len))
+                e->rlen == sig_le16(raw) && !memcmp(cross->prefix[i], raw, len))
                 return true;
         }
     }
-    size_t pos = c->cross_pos;
-    if (sig_dedup_seen(c->cross_seen, &c->cross_pos, slot->log_id, slot->qxdm_ts, raw, len))
+    size_t pos = cross->pos;
+    if (sig_dedup_seen_cap(cross->seen, SIG_CROSS_DEDUP_CAP, &cross->pos,
+                           slot->log_id, slot->qxdm_ts, raw, len))
         return true;
     /* Only plaintext AUX can exceed the zlog ceiling in this cache. */
-    if (len > SIG_ZLOG_MAX) memcpy(c->aux_prefix[pos], raw, SIG_ZLOG_MAX);
+    if (len > SIG_ZLOG_MAX) memcpy(cross->prefix[pos], raw, SIG_ZLOG_MAX);
     return false;
 }
 
@@ -5847,12 +5871,12 @@ static void *sig_consumer_thread(void *arg) {
     SigZlogRecent *recent = calloc(SIG_ZLOG_RECENT_CAP, sizeof(SigZlogRecent));
 #ifdef SIG_ENABLE_DIAG_AUX
     SigDiagObservation *pend = calloc(SIG_DIAG_PEND_CAP + SIG_DIAG_BATCH_CAP, sizeof(*pend));
-    if (c->cap->diag_enabled) c->aux_prefix = calloc(SIG_DEDUP_RING, sizeof(*c->aux_prefix));
+    c->cross = c->cap->diag_enabled ? calloc(1, sizeof(*c->cross)) : NULL;
     size_t pend_cnt = 0;
 #endif
     if (!batch || !nr_asm || !lte_asm || !recent
 #ifdef SIG_ENABLE_DIAG_AUX
-        || !pend || (c->cap->diag_enabled && !c->aux_prefix)
+        || !pend || (c->cap->diag_enabled && !c->cross)
 #endif
     ) {
         c->reason = "record_format_failed";
@@ -5960,7 +5984,7 @@ cleanup:
     free(lte_asm);
     free(recent);
 #ifdef SIG_ENABLE_DIAG_AUX
-    free(c->aux_prefix);
+    free(c->cross);
     free(pend);
 #endif
     return NULL;
@@ -6333,6 +6357,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         loop_queries[nloop].id = want_nas ? (want_nr ? 0xB80B : 0xB0ED) : (want_nr ? 0xB821 : 0xB0C0);
         loop_queries[nloop].type = 0;
         nloop++;
+        if (cap.diag_enabled && sig_in_burst(now_mono, started_mono, last_fresh_mono))
+            sig_wake_before_burst_poll(&wake, &next_woken_ambr);
         if (next_woken_ambr && want_nr && want_nas) {
             loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 1; nloop++;
             loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 2; nloop++;
@@ -6438,11 +6464,10 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
         if (!g_stop && !fresh && !atomic_load(&ring.consumer_failed)) {
             if (had_err) {
-                sig_wake_wait_us(&wake, 2000, NULL);
+                sig_wake_wait_us(&wake, 2000, &next_woken_ambr);
             } else {
                 uint64_t idle_check_mono = monotonic_ms();
-                bool in_burst = (idle_check_mono - started_mono < 500ULL) ||
-                                (last_fresh_mono != 0 && idle_check_mono - last_fresh_mono < 300ULL);
+                bool in_burst = sig_in_burst(idle_check_mono, started_mono, last_fresh_mono);
                 if (!in_burst && idle_check_mono - last_stat_pub >= 1000ULL) {
                     sig_publish_poll_stats(&ring, poll_samples, poll_sample_count, poll_max_us);
                     last_stat_pub = idle_check_mono;

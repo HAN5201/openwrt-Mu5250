@@ -530,8 +530,8 @@ static void test_large_dci(void) {
 
 static void test_cross_prefix(void) {
     SigConsumerCtx c = {0};
-    c.aux_prefix = calloc(SIG_DEDUP_RING, sizeof(*c.aux_prefix));
-    assert(c.aux_prefix);
+    c.cross = calloc(1, sizeof(*c.cross));
+    assert(c.cross);
     uint8_t raw[2048] = {0, 8, 0xc0, 0xb0, 1};
     SigRawSlot slot = { .kind = SIG_SLOT_AUX_RECORD, .len = sizeof(raw),
                         .log_id = 0xB0C0, .qxdm_ts = 1 };
@@ -549,7 +549,62 @@ static void test_cross_prefix(void) {
     slot.kind = SIG_SLOT_ZLOG_RECORD;
     slot.len = SIG_ZLOG_MAX;
     assert(!sig_cross_seen(&c, &slot, raw));
-    free(c.aux_prefix);
+    memset(c.cross, 0, sizeof(*c.cross));
+    assert(SIG_DEDUP_RING == 32 && SIG_CROSS_DEDUP_CAP == 128);
+    /* 127 interleaved records must not evict the first full record yet. */
+    slot.kind = SIG_SLOT_AUX_RECORD;
+    slot.len = sizeof(raw);
+    for (unsigned i = 1; i <= SIG_CROSS_DEDUP_CAP; i++) {
+        raw[4] = (uint8_t)i;
+        slot.qxdm_ts = i;
+        assert(!sig_cross_seen(&c, &slot, raw));
+    }
+    raw[4] = slot.qxdm_ts = 1;
+    assert(sig_cross_seen(&c, &slot, raw));
+    slot.kind = SIG_SLOT_ZLOG_RECORD;
+    slot.len = SIG_ZLOG_MAX;
+    assert(sig_cross_seen(&c, &slot, raw));
+    raw[4] = slot.qxdm_ts = 129;
+    assert(!sig_cross_seen(&c, &slot, raw));
+    raw[4] = slot.qxdm_ts = 1;
+    assert(!sig_cross_seen(&c, &slot, raw)); /* first entry now overwritten */
+    free(c.cross);
+}
+
+static void test_burst_wake(void) {
+    SigWakeState w;
+    sig_wake_init(&w);
+    bool ambr = false;
+    assert(sig_in_burst(1200, 1, 1000));
+    sig_wake_signal(&w, true); /* 200 ms echo coalesced with a regular hint */
+    sig_wake_signal(&w, false);
+    sig_wake_before_burst_poll(&w, &ambr);
+    assert(ambr);
+    sig_wake_before_burst_poll(&w, &ambr);
+    assert(ambr); /* a prior AMBR query must not be canceled */
+    assert(!sig_in_burst(1300, 1, 1000));
+    assert(!sig_wake_wait_us(&w, 0, &ambr) && !ambr);
+    sig_wake_signal(&w, false); /* new hint during the last poll */
+    assert(sig_wake_wait_us(&w, 0, &ambr) && !ambr);
+    sig_wake_destroy(&w);
+
+    /* Simulate the default clock and complete condition-init failure. */
+    memset(&w, 0, sizeof(w));
+    assert(pthread_mutex_init(&w.lock, NULL) == 0);
+    assert(pthread_cond_init(&w.cond, NULL) == 0);
+    w.cond_inited = true;
+    w.cond_clock = CLOCK_REALTIME;
+    uint64_t start = monotonic_ms();
+    assert(!sig_wake_wait_us(&w, 10000, &ambr));
+    assert(monotonic_ms() - start >= 5);
+    assert(pthread_cond_destroy(&w.cond) == 0);
+    w.cond_inited = false;
+    start = monotonic_ms();
+    assert(!sig_wake_wait_us(&w, 10000, &ambr));
+    assert(monotonic_ms() - start >= 5);
+    sig_wake_signal(&w, true);
+    assert(sig_wake_wait_us(&w, 0, &ambr) && ambr);
+    sig_wake_destroy(&w);
 }
 
 static void test_sentinel(void) {
@@ -582,6 +637,7 @@ int main(int argc, char **argv) {
     test_arm();
     test_large_dci();
     test_cross_prefix();
+    test_burst_wake();
     test_sentinel();
     test_large_segments();
     test_consumer_extra();

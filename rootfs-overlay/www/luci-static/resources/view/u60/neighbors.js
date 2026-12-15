@@ -1119,8 +1119,8 @@ return view.extend({
 		if (!cells.length) {
 			frag.appendChild(E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'colspan': '9', 'style': 'padding:24px;text-align:center;opacity:0.75;' }, [
-					isLive
-						? (self.nbrFilter === 'inter' && !isSweeping
+					data.busy ? '信令采集结束后将自动恢复邻区测量。' : isLive
+						? (self.nbrFilter === 'inter' && !isSweeping && !data.sweep_blocked
 							? '连接态下基站暂未下发跨频段测量间隙 (MeasGap)，请点击右上角「全频段扫描」主动探测周边 4G / 5G 异频小区。'
 							: '正在采集周边 4G / 5G 小区测量数据...')
 						: '邻区测量已暂停，点击右上角「启动测量」恢复实时采集。'
@@ -1175,8 +1175,9 @@ return view.extend({
 		var qshFrames = data.qsh_frames || 0;
 		var qshBytes = data.diag_bytes || data.qsh_bytes || 0;
 		var isLive = this.nbrStreaming && (data.streaming !== false);
-		if (data.sweeping) this.sweepOptimisticUntil = 0;
-		var isSweeping = !!data.sweeping || (Date.now() < this.sweepOptimisticUntil);
+		var blocked = !!(data.busy || data.sweep_blocked);
+		if (blocked || data.sweeping) this.sweepOptimisticUntil = 0;
+		var isSweeping = !blocked && (!!data.sweeping || (Date.now() < this.sweepOptimisticUntil));
 		var sweepStep = data.sweep_step || '正在启动全频段 4G / 5G 扫频...';
 		var interCnt = (data.inter_count != null) ? data.inter_count : allCells.filter(function(c) { return c.scope === 'inter'; }).length;
 		var intraBandCnt = (data.intra_band_count != null) ? data.intra_band_count : allCells.filter(function(c) { return c.scope === 'intra_band'; }).length;
@@ -1188,9 +1189,10 @@ return view.extend({
 		if (dot) dot.className = 'u60-ns-dot' + (isSweeping ? ' warn' : (isLive ? ' live' : ''));
 		var title = document.getElementById('u60-nbr-title');
 		if (title) {
-			title.textContent = isSweeping
+			title.textContent = data.busy ? '信令采集正在使用 DIAG 通道，邻区测量暂不可用' : isSweeping
 				? ('全频段深度扫描中 · ' + sweepStep)
 				: (isLive ? '实时邻区测量运行中（同频 / 异频 / 辅载波）' : '实时邻区测量已暂停');
+			if (blocked && !data.busy) title.textContent += ' · 信令采集期间不可全频扫描';
 		}
 		var stats = document.getElementById('u60-nbr-stats');
 		if (stats) {
@@ -1214,12 +1216,12 @@ return view.extend({
 
 		var btnSweep = document.getElementById('u60-btn-sweep');
 		if (btnSweep) {
-			btnSweep.disabled = isSweeping;
+			btnSweep.disabled = isSweeping || blocked;
 			btnSweep.textContent = isSweeping ? '全频扫描中...' : '全频段扫描';
 		}
 		var btnToggle = document.getElementById('u60-btn-toggle');
 		if (btnToggle) {
-			btnToggle.disabled = isSweeping;
+			btnToggle.disabled = isSweeping || !!data.busy;
 			btnToggle.className = isLive ? 'cbi-button cbi-button-neutral' : 'cbi-button cbi-button-action';
 			btnToggle.textContent = isLive ? '暂停测量' : '启动测量';
 		}
@@ -1386,8 +1388,16 @@ return view.extend({
 								self.nbrStreaming = true;
 								self.sweepOptimisticUntil = Date.now() + 4000;
 								self.updateNbrPane(false);
-								toastInfo('已启动全频段深度扫描（约 12 秒），完成后自动恢复原网络制式', 3200);
-								return fs.exec('/usr/bin/u60-ctl', [ 'neighbors-sweep' ]).then(function() {
+								return fs.exec('/usr/bin/u60-ctl', [ 'neighbors-sweep' ]).then(parseJsonStdout).catch(function() { return {}; }).then(function(r) {
+									if (r.ok && !r.busy) {
+										toastInfo('已启动全频段深度扫描（约 12 秒），完成后自动恢复原网络制式', 3200);
+									} else {
+										self.sweepOptimisticUntil = 0;
+										var busy = r.error === 'signaling_active' || r.busy;
+										if (busy) self.lastNbr.sweep_blocked = true;
+										self.updateNbrPane(false);
+										toastInfo(busy ? '信令采集期间不可全频扫描' : '全频扫描启动失败', 3200);
+									}
 									return self.pollActive(false).then(function() { self.updateAll(true); });
 								});
 							}
