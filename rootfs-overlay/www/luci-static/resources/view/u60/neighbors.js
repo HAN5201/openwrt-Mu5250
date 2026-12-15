@@ -83,6 +83,44 @@ function toastInfo(msg, durMs) {
 	}
 }
 
+function sigMetricText(st) {
+	if (!st.by_log_id) return '';
+	const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
+	const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
+		global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
+	for (const k of Object.keys(names)) {
+		if (!st[k + '_samples']) continue;
+		lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
+			st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
+	}
+	lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
+	if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
+	if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
+		st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
+	lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
+	for (const id of Object.keys(st.by_log_id)) {
+		const x = st.by_log_id[id];
+		lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
+			' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
+	}
+	lines.push('未匹配不等于空口丢包。');
+	return lines.join('\n');
+}
+
+const sigProfiles = {
+	eco: { label: '省电', wait: 1500 },
+	balanced: { label: '均衡', wait: 750 },
+	performance: { label: '高性能', wait: 250 }
+};
+
+function sigProfileStatus(st) {
+	const p = sigProfiles[st.capture_profile];
+	const wait = st.idle_wait_us;
+	const warming = st.prewarm_count != null || st.prewarm_active;
+	return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
+		(warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
+}
+
 function sigModeLabel(mode) {
 	return ({
 		all: '全量 RRC + NAS',
@@ -502,6 +540,8 @@ return view.extend({
 		var selDur = document.getElementById('u60-sig-dur');
 		var selLim = document.getElementById('u60-sig-lim');
 		var selMode = document.getElementById('u60-sig-mode');
+		var selProfile = document.getElementById('u60-sig-profile');
+		var idle = document.getElementById('u60-sig-idle-us');
 		var btnClear = document.getElementById('u60-sig-clear');
 		var btnExp = document.getElementById('u60-sig-export');
 		var btnExpPcap = document.getElementById('u60-sig-export-pcap');
@@ -510,15 +550,20 @@ return view.extend({
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
 		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : ('实时空口信令抓取运行中（' + sigModeLabel(activeMode) + '）')) : reasonText(st.reason);
 		if (stats) {
-			stats.textContent = '模式 ' + sigModeLabel(activeMode) + '  ·  已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
+			stats.textContent = '模式 ' + sigModeLabel(activeMode) + sigProfileStatus(st) + '  ·  输出 ' + Number(st.count || 0) + ' 条记录  ·  原始数据 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
 				(st.dci_enabled ? ('  ·  4G DCI ' + Number(st.dci_records || 0) + ' 条') : '') +
-				(st.diag_enabled ? ('  ·  5G DIAG 观测 ' + Number(st.diag_observed || 0) + '（已匹配 ' + Number(st.zlog_matched || 0) + ' / 覆写漏采 ' + Number(st.zlog_missed || 0) + '）') : '') +
-				(st.poll_p99_us ? ('  ·  轮询 P99 ' + Number(st.poll_p99_us) + ' µs') : '') +
+				(st.diag_enabled ? ('  ·  DIAG 观测 ' + Number(st.diag_observed || 0) + '（已匹配 ' + Number(st.zlog_matched || 0) + ' / 仅日志头 ' + Number(st.zlog_missed || 0) + '）') : '') +
+				(st.global_gap_samples ? ('  ·  全局槽间隔 P99 ' + st.global_gap_p99_us + ' µs') : (st.poll_p99_us ? ('  ·  轮询 P99 ' + Number(st.poll_p99_us) + ' µs') : '')) +
 				(st.ring_dropped ? ('  ·  环队列丢弃 ' + Number(st.ring_dropped)) : '') +
 				(st.diag_queue_dropped ? ('  ·  DIAG 队列丢弃 ' + Number(st.diag_queue_dropped)) : '') +
 				(st.diag_shutdown_timeout ? '  ·  DIAG 退出超时' : '') +
 				(running && Number(st.duration_sec || 0) > 0 ? ('  ·  剩余 ' + Number(st.remaining_sec || 0) + ' 秒') : '');
+		}
+		var metrics = document.getElementById('u60-sig-metrics');
+		if (metrics) {
+			metrics.hidden = !st.by_log_id;
+			metrics.querySelector('pre').textContent = sigMetricText(st);
 		}
 		if (btnToggle) {
 			btnToggle.disabled = this.sigBusy;
@@ -530,6 +575,16 @@ return view.extend({
 		if (selMode) {
 			if (running && st.capture_mode) selMode.value = st.capture_mode;
 			selMode.disabled = running || this.sigBusy;
+		}
+		if (selProfile && idle) {
+			if (running && sigProfiles[st.capture_profile]) {
+				selProfile.value = st.capture_profile;
+				var defaultWait = sigProfiles[selProfile.value].wait;
+				if (st.idle_wait_us != null && Number(st.idle_wait_us) !== (idle.value === '' ? defaultWait : Number(idle.value)))
+					idle.value = Number(st.idle_wait_us) === defaultWait ? '' : String(st.idle_wait_us);
+			}
+			idle.placeholder = '默认 ' + sigProfiles[selProfile.value].wait;
+			selProfile.disabled = idle.disabled = running || this.sigBusy;
 		}
 		var modeHintEl = document.getElementById('u60-sig-mode-hint');
 		if (modeHintEl) modeHintEl.textContent = sigModeHint((selMode && selMode.value) || activeMode);
@@ -633,7 +688,7 @@ return view.extend({
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
 					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
-					r.dropped_in_zlog ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ 'ZLOG 覆写漏采' ])
+					r.dropped_in_zlog ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '仅日志头 · 未匹配' ])
 						: (r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ])
 						: (r.incomplete_segments ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;', 'title': 'missing_mask=0x' + Number(r.missing_mask || 0).toString(16) }, [ '分段缺片' ])
 						: (r.truncated ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '已截断' ])
@@ -884,12 +939,23 @@ return view.extend({
 	handleSigToggle: function() {
 		var self = this;
 		if (this.sigBusy) return;
-		this.sigBusy = true;
-		this.updateSigPane(false);
 		var running = !!(this.sigStatus && this.sigStatus.running);
 		var args = running
 			? [ 'stop' ]
 			: [ 'start', String((document.getElementById('u60-sig-dur') || {}).value || '60'), String((document.getElementById('u60-sig-lim') || {}).value || '2000'), String((document.getElementById('u60-sig-mode') || {}).value || 'all') ];
+		if (!running) {
+			var idle = document.getElementById('u60-sig-idle-us');
+			var value = idle.value.trim();
+			if (value && (!/^\d+$/.test(value) || Number(value) > 5000)) {
+				idle.focus();
+				return ui.addNotification(null, E('p', '空闲等待需留空或填写 0–5000 的整数（µs）'), 'warning');
+			}
+			idle.value = value;
+			args.push(document.getElementById('u60-sig-profile').value || 'eco');
+			if (value !== '') args.push(String(Number(value)));
+		}
+		this.sigBusy = true;
+		this.updateSigPane(false);
 		this._pollGen = (this._pollGen || 0) + 1;
 		this._pollPromise = null;
 		ctlSig(args).then(function(res) {
@@ -1299,7 +1365,11 @@ return view.extend({
 							E('span', { 'id': 'u60-sig-dot', 'class': 'u60-ns-dot' }),
 							E('span', { 'id': 'u60-sig-title' }, [ '正在读取抓取状态…' ])
 						]),
-						E('div', { 'id': 'u60-sig-stats', 'class': 'u60-ns-statline' })
+						E('div', { 'id': 'u60-sig-stats', 'class': 'u60-ns-statline' }),
+						E('details', { 'id': 'u60-sig-metrics', 'hidden': '' }, [
+							E('summary', {}, [ '采样间隔与分日志统计' ]),
+							E('pre', { 'style': 'overflow:auto;font-size:12px;' })
+						])
 					]),
 					E('div', { 'id': 'u60-sig-dec', 'class': 'u60-ns-decbadge loading' }, [ '正在检测 pycrate 解码引擎…' ])
 				]),
@@ -1316,6 +1386,17 @@ return view.extend({
 							var el = document.getElementById('u60-sig-mode-hint');
 							if (el) el.textContent = sigModeHint(this.value || 'all');
 						}),
+						makeFieldSelect('u60-sig-profile', '轮询策略', Object.keys(sigProfiles).map(function(key) {
+							var p = sigProfiles[key];
+							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'eco' ];
+						}), function() {
+							document.getElementById('u60-sig-idle-us').placeholder = '默认 ' + sigProfiles[this.value].wait;
+						}),
+						E('label', { 'class': 'u60-ns-field' }, [
+							E('span', {}, [ '空闲等待（µs）' ]),
+							E('input', { 'id': 'u60-sig-idle-us', 'class': 'cbi-input-text', 'type': 'text', 'inputmode': 'numeric',
+								'placeholder': '默认 1500', 'style': 'width:112px;min-width:0;height:33px;padding:3px 9px;font-size:12.5px;' })
+						]),
 						makeFieldSelect('u60-sig-dur', '抓取时长', [
 							[ '10', '10 秒' ], [ '30', '30 秒' ], [ '60', '60 秒', true ],
 							[ '300', '5 分钟' ], [ '600', '10 分钟' ], [ '0', '持续抓取' ]
@@ -1331,7 +1412,10 @@ return view.extend({
 						E('button', { 'id': 'u60-sig-clear', 'class': 'cbi-button cbi-button-reset', 'click': function() { self.handleSigClear(); } }, [ '清空记录' ])
 					])
 				]),
-				E('div', { 'id': 'u60-sig-mode-hint', 'style': 'font-size:11.5px;opacity:.78;margin-top:6px;line-height:1.45;' }, [ sigModeHint('all') ])
+				E('div', { 'style': 'font-size:11.5px;opacity:.78;padding:0 18px 10px;line-height:1.45;' }, [
+					E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
+					'空闲等待留空跟随策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。'
+				])
 			]),
 			E('div', { 'class': 'u60-ns-filterbar' }, [
 				makeFilterSelect('u60-sig-flt-rat', '制式', [ [ 'all', '全部制式' ], [ 'NR', '5G NR' ], [ 'LTE', '4G LTE' ] ], function() { self.updateSigPane(true); }),
@@ -1351,7 +1435,7 @@ return view.extend({
 				E('table', { 'id': 'u60-sig-table', 'class': 'table u60-ns-tbl' })
 			]),
 			E('div', { 'style': 'font-size:11.5px;opacity:.72;line-height:1.6;' }, [
-				'说明：4G LTE 信令通过 libdiag DCI 明文队列无损采集（无 1016 B 截断限制）；5G NR 通过高频解耦轮询 SDX75 ZTE QMI zlog 通道及专槽采集，并由 DIAG 漏包哨兵精准标记单槽覆写；原始字节落盘至 /tmp/u60-signaling.jsonl 后由常驻 pycrate 引擎解码并缓存。可通过上方「采集模式」切换全量 / 仅明文 NAS（防 5G 共享槽覆写）/ 仅 RRC / 单制式。'
+				'说明：LTE 优先使用 DCI，NR 读取共享最新槽和专槽。仅日志头表示 DIAG 观测未关联到 zlog 正文，可能由共享槽覆写或关联失败造成，不代表空口丢包。'
 			])
 		]);
 

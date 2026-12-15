@@ -4447,12 +4447,144 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     }
 }
 
+/* One polling producer, one status writer. Never sort on the QRTR path.
+ * Totals/maxima are cumulative; quantiles use the latest 1024 observations. */
+#define SIG_TIME_WINDOW 1024u
+enum SigTimeKind { T_POLL, T_GLOBAL, T_DEDICATED, T_GAP, T_BURST, T_IDLE, T_KINDS };
+static const char *const sig_time_names[T_KINDS] = {
+    "poll", "global_query", "dedicated_query", "global_gap", "burst_gap", "idle_gap"
+};
+typedef struct {
+    atomic_uint samples[SIG_TIME_WINDOW];
+    atomic_uint count, max_us, errors, empty;
+} SigTiming;
+static const uint16_t sig_metric_ids[] = {
+    0xB821, 0xB80A, 0xB80B, 0xB800, 0xB801, 0xB0C0, 0xB0EC, 0xB0ED, 0xB0E2, 0xB0E3
+};
+#define SIG_METRIC_IDS (sizeof(sig_metric_ids) / sizeof(sig_metric_ids[0]))
+typedef struct {
+    unsigned zlog, matched, missed, dci, aux;
+    /* Match window: DIAG reception minus zlog reception, -100 .. +600 ms. */
+    unsigned delays[701];
+} SigIdStats;
+typedef struct {
+    SigTiming times[T_KINDS];
+    uint64_t last_global_us;
+    bool waited;
+    SigIdStats ids[SIG_METRIC_IDS], total;
+    unsigned batch_max;
+    uint32_t scratch[SIG_TIME_WINDOW];
+} SigMetrics;
+
+static uint64_t sig_mono_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000ULL + (uint64_t)t.tv_nsec / 1000u;
+}
+
+static void sig_sample(SigTiming *t, uint64_t us) {
+    unsigned n = atomic_load_explicit(&t->count, memory_order_relaxed);
+    unsigned v = us > UINT32_MAX ? UINT32_MAX : (unsigned)us;
+    atomic_store_explicit(&t->samples[n % SIG_TIME_WINDOW], v, memory_order_relaxed);
+    if (v > atomic_load_explicit(&t->max_us, memory_order_relaxed))
+        atomic_store_explicit(&t->max_us, v, memory_order_relaxed);
+    atomic_store_explicit(&t->count, n + 1, memory_order_release);
+}
+
+static void sig_measure_query(SigMetrics *m, uint8_t type, int result, uint64_t start, uint64_t end) {
+    SigTiming *t = &m->times[type ? T_DEDICATED : T_GLOBAL];
+    sig_sample(t, end - start);
+    if (result < 0) { atomic_fetch_add(&t->errors, 1); return; }
+    if (!result) atomic_fetch_add(&t->empty, 1);
+    if (type) return;
+    /* Completion to completion, including unchanged/empty slots. A failed
+     * read doesn't break the gap; dedicated queries and waits are included. */
+    if (m->last_global_us) {
+        uint64_t delta = end - m->last_global_us;
+        sig_sample(&m->times[T_GAP], delta);
+        sig_sample(&m->times[m->waited ? T_IDLE : T_BURST], delta);
+    }
+    m->last_global_us = end;
+    m->waited = false;
+}
+
+static SigIdStats *sig_id_stats(SigMetrics *m, uint16_t id) {
+    if (m) for (size_t i = 0; i < SIG_METRIC_IDS; i++)
+        if (sig_metric_ids[i] == id) return &m->ids[i];
+    return NULL;
+}
+
+#ifdef SIG_ENABLE_DIAG_AUX
+static void sig_note_match(SigMetrics *m, uint16_t id, uint64_t diag_ms, uint64_t zlog_ms) {
+    SigIdStats *s = sig_id_stats(m, id);
+    int64_t bin = (int64_t)diag_ms - (int64_t)zlog_ms + 100;
+    if (!s || bin < 0 || bin > 700) return;
+    s->delays[bin]++; s->matched++;
+    m->total.delays[bin]++; m->total.matched++;
+}
+#endif
+
+static void sig_delay_json(FILE *fp, const SigIdStats *s) {
+    if (!s->matched) return;
+    unsigned sum = 0;
+    int p50 = -101, p99 = -101;
+    for (int i = 0; i <= 700; i++) {
+        sum += s->delays[i];
+        if (p50 == -101 && sum * 100ULL >= s->matched * 50ULL) p50 = i - 100;
+        if (sum * 100ULL >= s->matched * 99ULL) { p99 = i - 100; break; }
+    }
+    fprintf(fp, ",\"diag_delay_p50_ms\":%d,\"diag_delay_p99_ms\":%d", p50, p99);
+}
+
+static int sig_cmp_u32(const void *a, const void *b) {
+    uint32_t va = *(const uint32_t *)a, vb = *(const uint32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static void sig_metrics_json(FILE *fp, SigMetrics *m) {
+    if (!m) { fputs(",\"poll_p99_us\":0,\"poll_max_us\":0", fp); return; }
+    for (unsigned i = 0; i < T_KINDS; i++) {
+        const SigTiming *t = &m->times[i];
+        const char *k = sig_time_names[i];
+        unsigned count = atomic_load_explicit(&t->count, memory_order_acquire);
+        unsigned n = count < SIG_TIME_WINDOW ? count : SIG_TIME_WINDOW;
+        for (unsigned j = 0; j < n; j++)
+            m->scratch[j] = atomic_load_explicit(&t->samples[j], memory_order_relaxed);
+        qsort(m->scratch, n, sizeof(m->scratch[0]), sig_cmp_u32);
+        fprintf(fp, ",\"%s_samples\":%u,\"%s_p50_us\":%u,\"%s_p99_us\":%u,\"%s_max_us\":%u",
+                k, count, k, n ? m->scratch[n / 2] : 0,
+                k, n ? m->scratch[n * 99 / 100] : 0, k, atomic_load(&t->max_us));
+        if (i == T_GLOBAL || i == T_DEDICATED)
+            fprintf(fp, ",\"%s_errors\":%u,\"%s_empty\":%u", k, atomic_load(&t->errors), k, atomic_load(&t->empty));
+    }
+    fprintf(fp, ",\"diag_batch_max\":%u", m->batch_max);
+    sig_delay_json(fp, &m->total);
+    fputs(",\"by_log_id\":{", fp);
+    bool comma = false;
+    for (size_t i = 0; i < SIG_METRIC_IDS; i++) {
+        const SigIdStats *s = &m->ids[i];
+        if (!s->zlog && !s->matched && !s->missed && !s->dci && !s->aux) continue;
+        fprintf(fp, "%s\"%04X\":{\"zlog_records\":%u,\"diag_observed\":%u,\"zlog_matched\":%u,"
+                    "\"zlog_missed\":%u,\"dci_records\":%u,\"aux_records\":%u",
+                comma ? "," : "", sig_metric_ids[i], s->zlog, s->matched + s->missed,
+                s->matched, s->missed, s->dci, s->aux);
+        sig_delay_json(fp, s);
+        fputc('}', fp);
+        comma = true;
+    }
+    fputc('}', fp);
+}
+
 #ifndef SIG_BYTE_LIMIT
 #define SIG_BYTE_LIMIT (8ULL * 1024 * 1024)
 #endif
 typedef struct {
     char id[65];
     const char *capture_mode;
+    const char *profile;
+    unsigned idle_us;
+    atomic_uint prewarm_count;
+    atomic_bool prewarm_active;
     bool ready, failed;
     unsigned long long output_bytes;
     unsigned count, max_records, diag_observed, diag_queue_dropped;
@@ -4463,7 +4595,7 @@ typedef struct {
     unsigned diag_mask_acks, diag_mask_rejected;
     bool dci_enabled;
     unsigned dci_records, ring_dropped, zlog_matched, zlog_missed;
-    unsigned poll_p99_us, poll_max_us;
+    SigMetrics *metrics;
     atomic_uint zlog_rearms;
 } SigCapture;
 
@@ -4532,6 +4664,9 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
     if (remaining < 0) remaining = 0;
     fprintf(fp, "{\"capture_id\":\"%s\",\"capture_mode\":", cap->id);
     sig_json_escape_str(fp, cap->capture_mode ? cap->capture_mode : "all");
+    fprintf(fp, ",\"capture_profile\":\"%s\",\"idle_wait_us\":%u,\"prewarm_count\":%u,\"prewarm_active\":%s",
+            cap->profile ? cap->profile : "eco", cap->profile ? cap->idle_us : 1500u,
+            atomic_load(&cap->prewarm_count), running && atomic_load(&cap->prewarm_active) ? "true" : "false");
     fprintf(fp, ",\"capture_ready\":%s,\"output_bytes\":%llu,",
             cap->ready && running ? "true" : "false", cap->output_bytes);
     fprintf(fp, "\"ok\":%s,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
@@ -4541,9 +4676,10 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
             duration, remaining, count, fragments, errors, truncated_errors, raw_bytes);
     sig_json_escape_str(fp, reason ? reason : "");
     fprintf(fp, ",\"dci_enabled\":%s,\"dci_records\":%u,\"ring_dropped\":%u,"
-                "\"zlog_matched\":%u,\"zlog_missed\":%u,\"poll_p99_us\":%u,\"poll_max_us\":%u",
+                "\"zlog_matched\":%u,\"zlog_missed\":%u",
             cap->dci_enabled ? "true" : "false", cap->dci_records, cap->ring_dropped,
-            cap->zlog_matched, cap->zlog_missed, cap->poll_p99_us, cap->poll_max_us);
+            cap->zlog_matched, cap->zlog_missed);
+    sig_metrics_json(fp, cap->metrics);
 #ifdef SIG_ENABLE_DIAG_AUX
     fprintf(fp, ",\"diag_observed\":%u,\"diag_queue_dropped\":%u,\"diag_callbacks\":%u,\"diag_valid_frames\":%u,"
                 "\"diag_pending\":%u,\"diag_enabled\":%s,\"diag_shutdown_timeout\":%s",
@@ -4779,8 +4915,6 @@ typedef struct {
     atomic_bool stop;
     atomic_bool consumer_failed;
     atomic_uint poll_errors;
-    atomic_uint poll_p99_us;
-    atomic_uint poll_max_us;
     char consumer_reason[64];
     SigWakeState *wake;
 } SigRawRing;
@@ -5112,7 +5246,7 @@ typedef struct {
     SigDiagObservation seen[SIG_DIAG_EMIT_CAP];
     uint16_t seen_hash[SIG_DIAG_SEEN_HASH];
     size_t head, count, seen_next, seen_count;
-    unsigned dropped, callbacks, valid_frames;
+    unsigned dropped, callbacks, valid_frames, batch_max;
     bool raw_sent, hdlc_sent;
     int raw_rc, hdlc_rc;
     unsigned mask_acks, mask_rejected;
@@ -5241,6 +5375,7 @@ static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t i
 static void sig_diag_snapshot_locked(SigDiagAuxCtx *ctx, SigCapture *cap) {
     cap->diag_queue_dropped = ctx->dropped;
     cap->diag_callbacks = ctx->callbacks;
+    if (cap->metrics) cap->metrics->batch_max = ctx->batch_max;
     cap->diag_valid_frames = ctx->valid_frames;
     cap->diag_pending = (unsigned)ctx->count;
     cap->diag_mask_raw_sent = ctx->raw_sent;
@@ -5287,6 +5422,11 @@ static enum SigWriteResult sig_diag_write_observation(SigCapture *cap, FILE *out
     enum SigWriteResult result = sig_write_record(cap, out, line, (size_t)n);
     if (result != SIG_WRITE_OK) return result;
     cap->diag_observed++;
+    if (mark_dropped) {
+        cap->zlog_missed++;
+        SigIdStats *s = sig_id_stats(cap->metrics, item->log_id);
+        if (s) s->missed++;
+    }
     if (cap->count >= cap->max_records) return SIG_WRITE_RECORD_LIMIT;
     return SIG_WRITE_OK;
 }
@@ -5402,11 +5542,9 @@ static int sig_diag_aux_cb(unsigned char *buf, int len, void *arg) {
         return 0;
     }
     ctx->callbacks++;
+    unsigned epoch = atomic_load(&ctx->epoch);
     if (!ctx->hdlc_seen && ctx->frame_len == 0 && !ctx->escaped && !ctx->overflow &&
-        sig_diag_try_non_hdlc(ctx, buf, (size_t)len)) {
-        pthread_mutex_unlock(&ctx->lock);
-        return 0;
-    }
+        sig_diag_try_non_hdlc(ctx, buf, (size_t)len)) goto batch_done;
     for (int i = 0; i < len && !atomic_load(&ctx->stop); i++) {
         uint8_t value = buf[i];
         if (value == 0x7e) {
@@ -5430,6 +5568,10 @@ static int sig_diag_aux_cb(unsigned char *buf, int len, void *arg) {
         }
         if (ctx->frame_len == sizeof(ctx->frame)) ctx->overflow = true;
         else ctx->frame[ctx->frame_len++] = value;
+    }
+batch_done: {
+        unsigned batch = atomic_load(&ctx->epoch) - epoch;
+        if (batch > ctx->batch_max) ctx->batch_max = batch;
     }
     pthread_mutex_unlock(&ctx->lock);
     return 0;
@@ -5558,23 +5700,6 @@ static bool sig_source_enabled(const SigSource *src, bool want_nr, bool want_lte
     return true;
 }
 
-static int sig_cmp_u32(const void *a, const void *b) {
-    uint32_t va = *(const uint32_t *)a, vb = *(const uint32_t *)b;
-    return (va > vb) - (va < vb);
-}
-
-static void sig_publish_poll_stats(SigRawRing *ring, const uint32_t *samples, size_t n, uint32_t max_us) {
-    atomic_store(&ring->poll_max_us, max_us);
-    if (n == 0) return;
-    uint32_t sorted[1024];
-    if (n > sizeof(sorted) / sizeof(sorted[0])) n = sizeof(sorted) / sizeof(sorted[0]);
-    memcpy(sorted, samples, n * sizeof(uint32_t));
-    qsort(sorted, n, sizeof(uint32_t), sig_cmp_u32);
-    size_t idx = (n * 99u) / 100u;
-    if (idx >= n) idx = n - 1;
-    atomic_store(&ring->poll_p99_us, sorted[idx]);
-}
-
 #define SIG_ZLOG_RECENT_CAP 256
 #define SIG_DIAG_PEND_CAP   1024
 #define SIG_DIAG_BATCH_CAP  256
@@ -5668,7 +5793,6 @@ static void sig_correlate_diag_pending(SigConsumerCtx *c,
         for (size_t i = 0; i < popped; i++) {
             if (*pend_cnt >= SIG_DIAG_PEND_CAP) {
                 enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, &pend[0], true);
-                if (wr == SIG_WRITE_OK) c->cap->zlog_missed++;
                 if (!sig_write_can_continue(c->cap, wr, stop_reason, &c->errors)) return;
                 memmove(&pend[0], &pend[1], (*pend_cnt - 1) * sizeof(pend[0]));
                 (*pend_cnt)--;
@@ -5700,15 +5824,14 @@ static void sig_correlate_diag_pending(SigConsumerCtx *c,
         }
         if (best_idx >= 0) {
             recent[best_idx].matched = true;
+            sig_note_match(c->cap->metrics, obs.log_id, obs.mono_ms, recent[best_idx].mono_ms);
             c->cap->diag_observed++;
             c->cap->zlog_matched++;
             continue;
         }
         if (flush_all || (now_mono >= obs.mono_ms && now_mono - obs.mono_ms >= 350ULL)) {
             enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, &obs, true);
-            if (wr == SIG_WRITE_OK) {
-                c->cap->zlog_missed++;
-            } else {
+            if (wr != SIG_WRITE_OK) {
                 sig_write_can_continue(c->cap, wr, stop_reason, &c->errors);
                 for (size_t rem = i + 1; rem < *pend_cnt; rem++) pend[write_idx++] = pend[rem];
                 *pend_cnt = write_idx;
@@ -5745,6 +5868,13 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     if (!src || !sig_source_enabled(src, c->want_nr, c->want_lte, c->want_nas, c->want_rrc))
         return true;
 
+    /* Count raw source records, before cross-source dedup and assembly. */
+    SigIdStats *stats = sig_id_stats(c->cap->metrics, src->log_id);
+    if (stats) {
+        if (slot->kind == SIG_SLOT_ZLOG_RECORD) stats->zlog++;
+        if (slot->kind == SIG_SLOT_DCI_RECORD) stats->dci++;
+        if (slot->kind == SIG_SLOT_AUX_RECORD) stats->aux++;
+    }
     uint16_t raw_decl_len = (rlen >= 2) ? sig_le16(raw) : (uint16_t)rlen;
     bool has_matched_diag = false;
     uint32_t matched_diag_seq = 0;
@@ -5765,6 +5895,7 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
         if (best_idx >= 0) {
             has_matched_diag = true;
             matched_diag_seq = pend[best_idx].diag_seq;
+            sig_note_match(c->cap->metrics, src->log_id, pend[best_idx].mono_ms, slot->recv_mono_ms);
             c->cap->diag_observed++;
             c->cap->zlog_matched++;
             memmove(&pend[best_idx], &pend[best_idx + 1],
@@ -5959,8 +6090,6 @@ static void *sig_consumer_thread(void *arg) {
 
         uint64_t now_mono = monotonic_ms();
         if (!c->cap->failed && now_mono - last_status >= 1000ULL) {
-            c->cap->poll_p99_us = atomic_load(&c->ring->poll_p99_us);
-            c->cap->poll_max_us = atomic_load(&c->ring->poll_max_us);
             unsigned tot_err = c->errors + atomic_load(&c->ring->poll_errors);
             if (!sig_write_status(c->cap, c->status_json, true, c->started, c->duration_sec,
                                   c->cap->count, c->fragments, tot_err, c->truncated_errors,
@@ -5988,6 +6117,49 @@ cleanup:
     free(pend);
 #endif
     return NULL;
+}
+
+static bool sig_configure_poll(SigCapture *cap, const char *profile, const char *idle) {
+    if (!profile || !*profile) profile = "eco";
+    if (!strcmp(profile, "eco")) cap->idle_us = 1500;
+    else if (!strcmp(profile, "balanced")) cap->idle_us = 750;
+    else if (!strcmp(profile, "performance")) cap->idle_us = 250;
+    else return false;
+    cap->profile = profile;
+    if (idle && *idle) {
+        if (strlen(idle) > 4 || strspn(idle, "0123456789") != strlen(idle)) return false;
+        unsigned long wait = strtoul(idle, NULL, 10);
+        if (wait > 5000) return false;
+        cap->idle_us = (unsigned)wait;
+    }
+    return true;
+}
+
+typedef struct {
+    struct timespec stamp;
+    uint64_t next_check, until;
+    bool initialized;
+} SigPrewarm;
+
+/* u60-nas-ctl touches the existing lock before CFUN=1 / RAT / PLMN changes.
+ * Sample its metadata at most every 10 ms; stale hints from older runs are
+ * ignored. Use monotonic time for the bounded high-rate window. */
+static bool sig_prewarm(SigPrewarm *w, SigCapture *cap, int fd, uint64_t now) {
+    if (now >= w->next_check) {
+        w->next_check = now + 10;
+        struct stat st;
+        if (!fstat(fd, &st)) {
+            if (w->initialized && (st.st_mtim.tv_sec != w->stamp.tv_sec ||
+                                   st.st_mtim.tv_nsec != w->stamp.tv_nsec)) {
+                w->until = now + 6000;
+                atomic_fetch_add(&cap->prewarm_count, 1);
+            }
+            w->initialized = true;
+            w->stamp = st.st_mtim;
+        }
+        atomic_store(&cap->prewarm_active, now < w->until);
+    }
+    return now < w->until;
 }
 
 static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_json,
@@ -6022,6 +6194,10 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         return 1;
     }
     cap.capture_mode = mode;
+    if (!sig_configure_poll(&cap, getenv("U60_SIGNALING_PROFILE"), getenv("U60_SIGNALING_IDLE_US"))) {
+        puts("{\"ok\":false,\"error\":\"invalid_poll_parameters\"}");
+        return 1;
+    }
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_sig);
@@ -6059,6 +6235,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 
+    SigPrewarm prewarm = {0};
+    sig_prewarm(&prewarm, &cap, lock_fd, monotonic_ms());
     static SigSource sources[] = {
         { 0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0} },
         { 0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0} },
@@ -6225,6 +6403,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     uint64_t last_rearm = started_mono, last_ded_poll = 0, last_fresh_mono = 0;
     uint64_t last_nr_global_zlog_mono = started_mono;
     (void)last_nr_global_zlog_mono;
+    /* Best-effort telemetry. No extra allocations on the polling path. */
+    cap.metrics = calloc(1, sizeof(*cap.metrics));
     cap.ready = true;
     if (!sig_write_status(&cap, status_json, true, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, "running")) {
         reason = "status_write_failed";
@@ -6243,7 +6423,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         (force || ((callback_fd = lock_diag_callback()) >= 0 && !diag_peer_active(true)))) {
         pthread_mutex_lock(&aux_ctx->lock);
         aux_ctx->head = aux_ctx->count = aux_ctx->seen_next = aux_ctx->seen_count = 0;
-        aux_ctx->dropped = aux_ctx->callbacks = aux_ctx->valid_frames = 0;
+        aux_ctx->batch_max = aux_ctx->dropped = aux_ctx->callbacks = aux_ctx->valid_frames = 0;
         aux_ctx->raw_sent = aux_ctx->hdlc_sent = false;
         aux_ctx->raw_rc = aux_ctx->hdlc_rc = 0;
         aux_ctx->mask_acks = aux_ctx->mask_rejected = 0;
@@ -6319,10 +6499,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 
-    uint32_t poll_samples[1024];
-    size_t poll_sample_count = 0, poll_sample_pos = 0;
-    uint32_t poll_max_us = 0;
-    uint64_t last_stat_pub = started_mono;
     bool next_woken_ambr = false;
 #ifdef SIG_ENABLE_DIAG_AUX
     SigSentinel sentinel = {0};
@@ -6348,6 +6524,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             sig_wake_wait_us(&wake, 50000, NULL);
             continue;
         }
+        bool warming = sig_prewarm(&prewarm, &cap, lock_fd, now_mono);
         bool fresh = false;
         bool had_err = false;
         struct timespec loop_t0;
@@ -6357,7 +6534,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         loop_queries[nloop].id = want_nas ? (want_nr ? 0xB80B : 0xB0ED) : (want_nr ? 0xB821 : 0xB0C0);
         loop_queries[nloop].type = 0;
         nloop++;
-        if (cap.diag_enabled && sig_in_burst(now_mono, started_mono, last_fresh_mono))
+        if (cap.diag_enabled && (warming || !cap.idle_us || sig_in_burst(now_mono, started_mono, last_fresh_mono)))
             sig_wake_before_burst_poll(&wake, &next_woken_ambr);
         if (next_woken_ambr && want_nr && want_nas) {
             loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 1; nloop++;
@@ -6378,8 +6555,11 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
 
         for (size_t i = 0; i < nloop && !g_stop && !atomic_load(&ring.consumer_failed); i++) {
             uint8_t resp[0x40c];
+            uint64_t query_start = sig_mono_us();
             int fetched = sig_fetch_zlog(qmi.client, qmi.send, loop_queries[i].id, loop_queries[i].type, resp);
-            uint64_t recv_mono_ms = monotonic_ms();
+            uint64_t query_end = sig_mono_us();
+            if (cap.metrics) sig_measure_query(cap.metrics, loop_queries[i].type, fetched, query_start, query_end);
+            uint64_t recv_mono_ms = query_end / 1000ULL;
             if (fetched == -2) {
                 uint16_t id = sig_le16(resp + 10), length = sig_le16(resp + 8);
                 uint64_t ts = (uint64_t)get_le32(resp + 12) | ((uint64_t)get_le32(resp + 16) << 32);
@@ -6434,13 +6614,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         clock_gettime(CLOCK_MONOTONIC, &loop_t1);
         long long elapsed_us = (long long)(loop_t1.tv_sec - loop_t0.tv_sec) * 1000000LL
                              + (long long)(loop_t1.tv_nsec - loop_t0.tv_nsec) / 1000LL;
-        if (!had_err && elapsed_us >= 0) {
-            uint32_t samp = (elapsed_us > 10000000LL) ? 10000000u : (uint32_t)elapsed_us;
-            poll_samples[poll_sample_pos] = samp;
-            poll_sample_pos = (poll_sample_pos + 1) % (sizeof(poll_samples) / sizeof(poll_samples[0]));
-            if (poll_sample_count < sizeof(poll_samples) / sizeof(poll_samples[0])) poll_sample_count++;
-            if (samp > poll_max_us) poll_max_us = samp;
-        }
+        if (!had_err && elapsed_us >= 0 && cap.metrics)
+            sig_sample(&cap.metrics->times[T_POLL], (uint64_t)elapsed_us);
         if (!g_stop && !had_err && !atomic_load(&ring.consumer_failed)) {
             bool rearm;
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -6452,7 +6627,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             } else
 #endif
             {
-                rearm = !fresh && now_mono >= last_rearm + 5000ULL &&
+                rearm = !warming && !fresh && now_mono >= last_rearm + 5000ULL &&
                         (!last_fresh_mono || now_mono >= last_fresh_mono + 2000ULL);
             }
             if (rearm) {
@@ -6464,20 +6639,18 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
         if (!g_stop && !fresh && !atomic_load(&ring.consumer_failed)) {
             if (had_err) {
+                if (cap.metrics) cap.metrics->waited = true;
                 sig_wake_wait_us(&wake, 2000, &next_woken_ambr);
             } else {
                 uint64_t idle_check_mono = monotonic_ms();
-                bool in_burst = sig_in_burst(idle_check_mono, started_mono, last_fresh_mono);
-                if (!in_burst && idle_check_mono - last_stat_pub >= 1000ULL) {
-                    sig_publish_poll_stats(&ring, poll_samples, poll_sample_count, poll_max_us);
-                    last_stat_pub = idle_check_mono;
-                }
+                bool in_burst = warming || !cap.idle_us || sig_in_burst(idle_check_mono, started_mono, last_fresh_mono);
                 if (in_burst) {
                     if (elapsed_us >= 0 && elapsed_us < 50)
                         usleep(200);
                 } else {
+                    if (cap.metrics) cap.metrics->waited = true;
                     bool woken_ambr = false;
-                    if (sig_wake_wait_us(&wake, 1500, &woken_ambr)) {
+                    if (sig_wake_wait_us(&wake, cap.idle_us, &woken_ambr)) {
                         last_fresh_mono = monotonic_ms();
                         next_woken_ambr = woken_ambr;
                     }
@@ -6486,7 +6659,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 
-    sig_publish_poll_stats(&ring, poll_samples, poll_sample_count, poll_max_us);
     atomic_store(&ring.stop, true);
     bool shutdown_timeout = false;
     if (g_stop && strcmp(reason, "completed") == 0) reason = "stopped";
@@ -6537,8 +6709,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     pthread_mutex_lock(&ring.lock);
     cap.ring_dropped = ring.dropped;
     pthread_mutex_unlock(&ring.lock);
-    cap.poll_p99_us = atomic_load(&ring.poll_p99_us);
-    cap.poll_max_us = atomic_load(&ring.poll_max_us);
 
     if (fclose(out) != 0) { reason = "output_write_failed"; errors++; cap.failed = true; }
     if (qmi_open) {
@@ -6552,6 +6722,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     if (!sig_write_status(&cap, status_json, false, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, reason)) {
         reason = "status_write_failed"; cap.failed = true;
     }
+    free(cap.metrics);
     if (shutdown_timeout) {
         /* Live vendor threads may still reference this stack. Do not return,
          * run library destructors or destroy their synchronization objects. */

@@ -18,6 +18,8 @@
   let sigDur = '60';
   let sigLim = '2000';
   let sigMode = 'all';
+  let sigProfile = 'eco';
+  let sigIdleUs = '';
   let sigFltRat = 'all';
   let sigFltLayer = 'all';
   let sigFltDir = 'all';
@@ -1379,6 +1381,44 @@
     })[reason] || reason || '就绪 · 点击开始抓取';
   }
 
+  function sigMetricText(st) {
+    if (!st.by_log_id) return '';
+    const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
+    const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
+      global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
+    for (const k of Object.keys(names)) {
+      if (!st[k + '_samples']) continue;
+      lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
+        st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
+    }
+    lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
+    if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
+    if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
+      st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
+    lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
+    for (const id of Object.keys(st.by_log_id)) {
+      const x = st.by_log_id[id];
+      lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
+        ' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
+    }
+    lines.push('未匹配不等于空口丢包。');
+    return lines.join('\n');
+  }
+
+  const sigProfiles = {
+    eco: { label: '省电', wait: 1500 },
+    balanced: { label: '均衡', wait: 750 },
+    performance: { label: '高性能', wait: 250 }
+  };
+
+  function sigProfileStatus(st) {
+    const p = sigProfiles[st.capture_profile];
+    const wait = st.idle_wait_us;
+    const warming = st.prewarm_count != null || st.prewarm_active;
+    return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
+      (warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
+  }
+
   function sigModeLabel(mode) {
     return ({
       all: '全量 RRC + NAS',
@@ -1521,7 +1561,7 @@
         ? 'SHT=4 新上下文加密'
         : (r.security_header_type === 2 ? 'SHT=2 加密' : '加密头');
       const statusBadge = r.dropped_in_zlog
-        ? '<span class="badge b-amber">ZLOG 覆写漏采</span>'
+        ? '<span class="badge b-amber">仅日志头 · 未匹配</span>'
         : (r.diag_observed
         ? '<span class="badge b-gray">仅 DIAG 日志头</span>'
         : (r.incomplete_segments
@@ -1707,12 +1747,17 @@
     if (statEl) {
       const dci = st.dci_enabled ? ` · 4G DCI ${Number(st.dci_records || 0)} 条` : '';
       const diag = st.diag_enabled
-        ? ` · 5G DIAG 观测 ${Number(st.diag_observed || 0)}（匹配 ${Number(st.zlog_matched || 0)} / 漏采 ${Number(st.zlog_missed || 0)}）` : '';
-      const p99 = st.poll_p99_us ? ` · P99 ${Number(st.poll_p99_us)}µs` : '';
+        ? ` · DIAG 观测 ${Number(st.diag_observed || 0)}（匹配 ${Number(st.zlog_matched || 0)} / 仅日志头 ${Number(st.zlog_missed || 0)}）` : '';
+      const p99 = st.global_gap_samples ? ` · 全局槽间隔 P99 ${st.global_gap_p99_us} µs` : (st.poll_p99_us ? ` · 轮询 P99 ${Number(st.poll_p99_us)} µs` : '');
       const rdrop = st.ring_dropped ? ` · 环丢弃 ${Number(st.ring_dropped)}` : '';
       const dropped = st.diag_queue_dropped ? ` · DIAG 队列丢弃 ${Number(st.diag_queue_dropped)}` : '';
       const shutdown = st.diag_shutdown_timeout ? ' · DIAG 退出超时' : '';
-      statEl.textContent = `模式 ${sigModeLabel(activeMode)} · 已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${dci}${diag}${p99}${rdrop}${dropped}${shutdown}`;
+      statEl.textContent = `模式 ${sigModeLabel(activeMode)}${sigProfileStatus(st)} · 输出 ${Number(st.count || 0)} 条记录 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${dci}${diag}${p99}${rdrop}${dropped}${shutdown}`;
+    }
+    const metrics = document.getElementById('sig-metrics');
+    if (metrics) {
+      metrics.hidden = !st.by_log_id;
+      metrics.querySelector('pre').textContent = sigMetricText(st);
     }
     const decEl = document.getElementById('sig-dec-pill');
     if (decEl) {
@@ -1759,6 +1804,19 @@
     if (modeSel) {
       if (running && st.capture_mode) modeSel.value = st.capture_mode;
       modeSel.disabled = running || sigBusy;
+    }
+    const profileSel = document.getElementById('sig-profile-sel');
+    const idleInput = document.getElementById('sig-idle-us');
+    if (profileSel && idleInput) {
+      if (running && sigProfiles[st.capture_profile]) {
+        sigProfile = profileSel.value = st.capture_profile;
+        if (st.idle_wait_us != null && Number(st.idle_wait_us) !== (sigIdleUs === '' ? sigProfiles[sigProfile].wait : Number(sigIdleUs))) {
+          sigIdleUs = Number(st.idle_wait_us) === sigProfiles[sigProfile].wait ? '' : String(st.idle_wait_us);
+          idleInput.value = sigIdleUs;
+        }
+      }
+      idleInput.placeholder = `默认 ${sigProfiles[sigProfile].wait}`;
+      profileSel.disabled = idleInput.disabled = running || sigBusy;
     }
     const modeHintEl = document.getElementById('sig-mode-hint');
     if (modeHintEl) modeHintEl.textContent = sigModeHint((modeSel && modeSel.value) || activeMode);
@@ -1971,7 +2029,8 @@
                 <span class="sig-dot ${running ? 'live' : ''}" id="sig-live-dot"></span>
                 <h3 class="sec-title" style="margin:0;" id="sig-live-title">${esc(running ? '信令抓取运行中' : sigReasonLabel(sst.reason))}</h3>
               </div>
-              <div class="muted sig-mono" id="sig-live-stats" style="margin-top:4px;">已捕获 ${Number(sst.count || 0)} 条 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
+              <div class="muted sig-mono" id="sig-live-stats" style="margin-top:4px;">输出 ${Number(sst.count || 0)} 条记录 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
+              <details id="sig-metrics" hidden><summary>采样间隔与分日志统计</summary><pre style="overflow:auto;font-size:12px;"></pre></details>
             </div>
             <span class="sig-dec-pill ${sst.decoder_warm ? 'ready' : ''}" id="sig-dec-pill">${sst.decoder_warm ? `pycrate 就绪 · 缓存 ${Number(sst.decoder_cache_entries || 0)}` : '解码预热中…'}</span>
           </div>
@@ -1988,6 +2047,17 @@
             </select>
             <div id="sig-mode-hint" class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.45;">${esc(sigModeHint(sigMode))}</div>
           </div>
+          <div class="grid-2" style="margin-bottom:4px;">
+            <label style="min-width:0;">轮询策略
+              <select id="sig-profile-sel" class="ios-select" style="width:100%;padding:8px;font-size:14px;" ${running || sigBusy ? 'disabled' : ''}>
+                ${Object.entries(sigProfiles).map(([key, p]) => `<option value="${key}" ${sigProfile === key ? 'selected' : ''}>${p.label} · ${p.wait} µs</option>`).join('')}
+              </select>
+            </label>
+            <label style="min-width:0;">空闲等待（µs）
+              <input id="sig-idle-us" class="ios-input" type="text" inputmode="numeric" style="width:100%;box-sizing:border-box;padding:8px;font-size:14px;" placeholder="默认 ${sigProfiles[sigProfile].wait}" value="${esc(sigIdleUs)}" ${running || sigBusy ? 'disabled' : ''}>
+            </label>
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-bottom:9px;">留空跟随策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。</div>
           <div class="grid-2" style="margin-bottom:9px;">
             <select id="sig-dur-sel" class="ios-select" style="padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="10" ${sigDur === '10' ? 'selected' : ''}>时长：10 秒</option>
@@ -2051,6 +2121,11 @@
         if (hintEl) hintEl.textContent = sigModeHint(sigMode);
       };
       document.getElementById('sig-dur-sel').onchange = (e) => { sigDur = e.target.value; };
+      document.getElementById('sig-profile-sel').onchange = (e) => {
+        sigProfile = e.target.value;
+        document.getElementById('sig-idle-us').placeholder = `默认 ${sigProfiles[sigProfile].wait}`;
+      };
+      document.getElementById('sig-idle-us').oninput = (e) => { sigIdleUs = e.target.value; };
       document.getElementById('sig-lim-sel').onchange = (e) => { sigLim = e.target.value; };
       document.getElementById('sig-flt-rat').onchange = (e) => { sigFltRat = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
       document.getElementById('sig-flt-layer').onchange = (e) => { sigFltLayer = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
@@ -2061,6 +2136,16 @@
 
       document.getElementById('sig-toggle-btn').onclick = async () => {
         if (sigBusy) return;
+        if (!sigStatus?.running) {
+          const idle = document.getElementById('sig-idle-us');
+          sigIdleUs = idle.value.trim();
+          if (sigIdleUs && (!/^\d+$/.test(sigIdleUs) || Number(sigIdleUs) > 5000)) {
+            idle.focus();
+            return toast('空闲等待需留空或填写 0–5000 的整数（µs）', true);
+          }
+          sigProfile = document.getElementById('sig-profile-sel').value;
+          idle.value = sigIdleUs;
+        }
         sigBusy = true;
         patchSigLiveDom();
         try {
@@ -2079,11 +2164,13 @@
             sigDur = document.getElementById('sig-dur-sel').value;
             sigLim = document.getElementById('sig-lim-sel').value;
             sigEpoch++;
-            const r = await api('sig_start', { duration: Number(sigDur), limit: Number(sigLim), mode: sigMode });
+            const params = { duration: Number(sigDur), limit: Number(sigLim), mode: sigMode, profile: sigProfile };
+            if (sigIdleUs !== '') params.idle_us = Number(sigIdleUs);
+            const r = await api('sig_start', params);
             sigEpoch++;
             if (r && r.ok) {
               sigStatus = Object.assign({}, sigStatus || {}, r);
-              toast(`已开始最高频信令抓取（${sigModeLabel(sigMode)}）`);
+              toast(`已开始信令抓取（${sigModeLabel(sigMode)}）`);
             } else {
               toast('启动失败: ' + ((r && r.error) || '未知错误'), true);
             }

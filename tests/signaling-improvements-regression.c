@@ -277,6 +277,7 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
     pthread_join(wtid, NULL);
     assert(wa.woken && wa.prefer_ambr);
     assert(ctx->valid_frames == 3 && ctx->mask_acks == 1 && ctx->count == 2);
+    assert(ctx->batch_max == 2); /* ACK is not a log observation. */
 
     /* 3. 0x98 + 0x10 LTE plaintext unwrapping pushes to SigRawRing */
     SigRawRing ring;
@@ -305,6 +306,8 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
         { 0xB821, 0, "NR", "RRC",  "downlink", 0, {0} },
     };
     SigCapture cap = { .id = "corr-test", .capture_mode = "nr", .max_records = 20, .ready = true, .diag_enabled = true };
+    cap.metrics = calloc(1, sizeof(*cap.metrics));
+    assert(cap.metrics);
     FILE *out = fopen(out_jsonl, "w");
     assert(out);
     SigConsumerCtx cons = {
@@ -339,9 +342,13 @@ static void test_diag_aux_and_correlation(const char *out_jsonl, const char *sta
     fclose(out);
 
     assert(cap.diag_observed == 2 && cap.zlog_matched == 1 && cap.zlog_missed == 1);
+    assert(sig_id_stats(cap.metrics, 0xB821)->matched == 1);
+    assert(sig_id_stats(cap.metrics, 0xB821)->zlog == 1);
+    assert(sig_id_stats(cap.metrics, 0xB80A)->missed == 1);
     assert(cap.count == 2);
     assert(sig_write_status(&cap, status_json, false, time(NULL), 1, cap.count, cons.fragments,
                             cons.errors, cons.truncated_errors, cons.raw_bytes, cons.reason));
+    free(cap.metrics);
     sig_ring_destroy(&ring);
     sig_wake_destroy(&wake);
     pthread_mutex_destroy(&ctx->lock);
@@ -632,8 +639,71 @@ static void test_sentinel(void) {
     assert(!s.grace_since && !s.misses);
 }
 
+static void test_p0_metrics(void) {
+    SigMetrics *m = calloc(1, sizeof(*m));
+    assert(m);
+    sig_measure_query(m, 0, 0, 100, 200);
+    sig_measure_query(m, 1, 50, 210, 410);
+    sig_measure_query(m, 0, 80, 420, 520);
+    m->waited = true;
+    sig_measure_query(m, 0, -1, 2020, 2120);
+    sig_measure_query(m, 0, 80, 4120, 4220);
+    assert(m->times[T_GLOBAL].count == 4 && m->times[T_GLOBAL].errors == 1);
+    assert(m->times[T_GLOBAL].empty == 1 && m->times[T_DEDICATED].count == 1);
+    assert(m->times[T_GAP].count == 2 && m->times[T_BURST].max_us == 320);
+    assert(m->times[T_IDLE].max_us == 3700 && m->times[T_GAP].max_us == 3700);
+    sig_note_match(m, 0xB821, 900, 1000);
+    sig_note_match(m, 0xB821, 1600, 1000);
+    sig_note_match(m, 0xB821, 1601, 1000);
+    assert(m->total.matched == 2);
+    for (unsigned i = 0; i < SIG_TIME_WINDOW; i++) sig_sample(&m->times[T_GAP], 234);
+    char *line = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&line, &len);
+    assert(f);
+    sig_metrics_json(f, m);
+    assert(fclose(f) == 0);
+    assert(strstr(line, "\"global_gap_p99_us\":234,") && strstr(line, "\"global_gap_max_us\":3700,"));
+    assert(strstr(line, "\"diag_delay_p50_ms\":-100,") && strstr(line, "\"diag_delay_p99_ms\":600"));
+    free(line);
+    free(m);
+}
+
+static void test_profile_and_prewarm(void) {
+    SigCapture cap = {0};
+    assert(sig_configure_poll(&cap, NULL, NULL) && cap.idle_us == 1500);
+    assert(sig_configure_poll(&cap, "eco", "") && cap.idle_us == 1500);
+    assert(sig_configure_poll(&cap, "balanced", NULL) && cap.idle_us == 750);
+    assert(sig_configure_poll(&cap, "performance", NULL) && cap.idle_us == 250);
+    assert(sig_configure_poll(&cap, "performance", "0") && !cap.idle_us);
+    assert(sig_configure_poll(&cap, "eco", "5000") && cap.idle_us == 5000);
+    assert(!sig_configure_poll(&cap, "other", NULL));
+    assert(!sig_configure_poll(&cap, "eco", "5001"));
+    assert(!sig_configure_poll(&cap, "eco", "-1"));
+    assert(!sig_configure_poll(&cap, "eco", "1.5"));
+    assert(!sig_configure_poll(&cap, "eco", "1e3"));
+    FILE *f = tmpfile();
+    assert(f);
+    SigPrewarm w = {0};
+    int fd = fileno(f);
+    assert(!sig_prewarm(&w, &cap, fd, 100)); /* stale lock timestamp */
+    struct timespec ts[2] = {{1, 0}, {2, 0}};
+    assert(futimens(fd, ts) == 0);
+    assert(!sig_prewarm(&w, &cap, fd, 101)); /* throttle */
+    assert(sig_prewarm(&w, &cap, fd, 110));
+    assert(sig_prewarm(&w, &cap, fd, 6100));
+    assert(!sig_prewarm(&w, &cap, fd, 6110));
+    assert(cap.prewarm_count == 1 && !cap.prewarm_active);
+    ts[1].tv_sec++;
+    assert(futimens(fd, ts) == 0 && sig_prewarm(&w, &cap, fd, 6200));
+    assert(cap.prewarm_count == 2 && cap.prewarm_active);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    test_profile_and_prewarm();
+    test_p0_metrics();
     test_arm();
     test_large_dci();
     test_cross_prefix();

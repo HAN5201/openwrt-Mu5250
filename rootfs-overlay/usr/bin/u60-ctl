@@ -1297,6 +1297,13 @@ if (cmd == 'signaling') {
 		let duration_raw = '' + (ARGV[2] ?? '60');
 		let limit_raw = '' + (ARGV[3] ?? '2000');
 		let mode_raw = lc(trim('' + (ARGV[4] ?? 'all')));
+		let profile = lc(trim('' + (ARGV[5] ?? 'eco')));
+		let idle = '' + (ARGV[6] ?? '');
+		if (!(profile in ['eco', 'balanced', 'performance']) ||
+		    (idle != '' && (!match(idle, /^[0-9]{1,4}$/) || int(idle, 10) > 5000))) {
+			print('{"ok":false,"error":"invalid_poll_parameters"}\n');
+			exit(1);
+		}
 		if (!match(duration_raw, /^[0-9]+$/) || !match(limit_raw, /^[0-9]+$/)) {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
 			exit(1);
@@ -1312,7 +1319,7 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		sig_worker_start();
-		spawn_detached(`U60_SIGNALING_DIAG_AUX=1 U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		spawn_detached(`U60_SIGNALING_DIAG_AUX=1 U60_SIGNALING_MODE=${mode_raw} U60_SIGNALING_PROFILE=${sq(profile)} U60_SIGNALING_IDLE_US=${sq(idle)} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
 		for (let i = 0; i < 80; i++) {
 			sleep(100);
