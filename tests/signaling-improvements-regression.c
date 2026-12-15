@@ -3,6 +3,7 @@
 #include "../src/u60-qmi-diag.c"
 #undef main
 #include <assert.h>
+#include <limits.h>
 
 static uint8_t g_mock_mode = 0;
 
@@ -447,8 +448,13 @@ static void test_consumer_extra(void) {
     ring.producer_done = true;
     pthread_attr_t attr;
     pthread_t tid;
+    size_t stack_sz = 64u * 1024u;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_sz < (size_t)PTHREAD_STACK_MIN)
+        stack_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
     assert(pthread_attr_init(&attr) == 0);
-    assert(pthread_attr_setstacksize(&attr, 64u * 1024u) == 0);
+    assert(pthread_attr_setstacksize(&attr, stack_sz) == 0);
     assert(pthread_create(&tid, &attr, sig_consumer_thread, &c) == 0);
     pthread_attr_destroy(&attr);
     assert(pthread_join(tid, NULL) == 0);
