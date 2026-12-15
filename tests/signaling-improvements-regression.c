@@ -1,0 +1,358 @@
+#define SIG_ENABLE_DIAG_AUX
+#define main collector_main
+#include "../src/u60-qmi-diag.c"
+#undef main
+#include <assert.h>
+
+static uint8_t g_mock_mode = 0;
+
+static int fake_qmi_send(qmi_client_type client, unsigned int id, void *req, unsigned int req_len,
+                         void *reply, unsigned int reply_len, unsigned int timeout) {
+    (void)client; (void)id; (void)req; (void)req_len; (void)timeout;
+    assert(reply_len == 0x40c);
+    uint8_t *r = reply;
+    memset(r, 0, reply_len);
+    if (g_mock_mode == 1) {
+        /* 0xB821 v28 (0x1c), off=35, len_off=29, stored_len=1022, byte at 0x404 non-zero payload spill */
+        r[4] = 0xfe; r[5] = 0x03;
+        r[8] = 0x20; r[9] = 0x06;   /* rec_len = 0x620 = 1568 */
+        r[10] = 0x21; r[11] = 0xb8; /* B821 */
+        r[12] = 0x11;               /* ts */
+        r[20] = 0x1c;               /* version 28 (raw+12 -> resp+20) */
+        r[27] = 100;                /* pci */
+        r[44] = 11;                 /* pdu_id */
+        r[49] = 0xf1; r[50] = 0x05; /* decl = 0x620 - 47 = 1521 (0x5f1) */
+        r[54] = 0;                  /* segment_id = 0 */
+        r[55] = 0x48;
+        r[0x404] = 0x99;            /* spilled ASN.1 payload byte */
+    } else if (g_mock_mode == 2) {
+        /* 0xB821 v20 (0x14), off=32, len_off=29, stored_len=1022 */
+        r[4] = 0xfe; r[5] = 0x03;
+        r[8] = 0x00; r[9] = 0x05;   /* rec_len = 0x500 = 1280 */
+        r[10] = 0x21; r[11] = 0xb8;
+        r[12] = 0x22;
+        r[20] = 0x14;               /* version 20 */
+        r[44] = 4;                  /* pdu_id */
+        r[49] = 0xd4; r[50] = 0x04; /* decl = 1280 - 44 = 1236 (0x4d4) */
+        r[0x404] = 0xaa;
+    } else if (g_mock_mode == 3) {
+        /* 0xB0C0 v30, off=24, len_off=19, stored_len=1020 */
+        r[4] = 0xfc; r[5] = 0x03;   /* 1020 */
+        r[8] = 0x10; r[9] = 0x05;   /* rec_len = 1296 */
+        r[10] = 0xc0; r[11] = 0xb0; /* B0C0 */
+        r[12] = 0x33;
+        r[20] = 30;                 /* LTE version 30 */
+        r[34] = 9;                  /* pdu_id = DL_DCCH */
+        r[39] = 0xec; r[40] = 0x04; /* decl = 1296 - 12 - 24 = 1260 */
+        r[44] = 0x12;
+    } else {
+        /* Invalid version 0 truncated B821 (must keep returning -2 for trunc_dedup) */
+        r[4] = 0xfc; r[5] = 0x03;
+        r[8] = 0xfc; r[9] = 0x03;
+        r[10] = 0x21; r[11] = 0xb8;
+        r[12] = 0x44; r[13] = 0x33; r[14] = 0x22; r[15] = 0x11;
+        r[20] = 0;
+    }
+    return 0;
+}
+
+static size_t build_b821_v26(uint8_t *buf, uint16_t pci, uint32_t arfcn, uint8_t pdu_id,
+                             uint8_t seg_id, const uint8_t *payload, uint16_t plen,
+                             uint16_t decl_override) {
+    memset(buf, 0, 47 + plen);
+    uint16_t decl = decl_override ? decl_override : plen;
+    uint16_t rlen = (uint16_t)(47 + plen);
+    buf[0] = (uint8_t)(rlen & 0xff);
+    buf[1] = (uint8_t)(rlen >> 8);
+    buf[2] = 0x21; buf[3] = 0xb8;
+    buf[4] = 1; /* qxdm_ts */
+    uint8_t *b = buf + 12;
+    b[0] = 26; /* version 26 */
+    b[7] = (uint8_t)(pci & 0xff); b[8] = (uint8_t)(pci >> 8);
+    b[17] = (uint8_t)(arfcn & 0xff); b[18] = (uint8_t)((arfcn >> 8) & 0xff);
+    b[19] = (uint8_t)((arfcn >> 16) & 0xff); b[20] = (uint8_t)((arfcn >> 24) & 0xff);
+    b[24] = pdu_id;
+    b[29] = (uint8_t)(decl & 0xff); b[30] = (uint8_t)(decl >> 8);
+    b[34] = seg_id;
+    memcpy(b + 35, payload, plen);
+    return rlen;
+}
+
+static void test_multi_slot_assembler(void) {
+    SigAssembler *asm_nr = calloc(1, sizeof(SigAssembler));
+    assert(asm_nr);
+    SigSource src = { 0xB821, 0, "NR", "RRC", "downlink", 0, {0} };
+    uint8_t raw[512];
+    SigParsed p;
+
+    const uint8_t a1[3] = {0x11, 0x12, 0x13}, a2[3] = {0x14, 0x15, 0x16}, a7[2] = {0x17, 0x18};
+    const uint8_t b1[2] = {0x21, 0x22}, b2[2] = {0x23, 0x24}, b7[2] = {0x25, 0x26};
+    const uint8_t tpad[10] = {0};
+
+    /* Start PDU A seg 1, interleave PDU B seg 1, inject truncated PDU C, finish both! */
+    size_t n = build_b821_v26(raw, 10, 627264, 4, 1, a1, sizeof(a1), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(!p.emit);
+
+    n = build_b821_v26(raw, 20, 633984, 9, 1, b1, sizeof(b1), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(!p.emit);
+
+    /* Truncated packet must NOT wipe PDU A or PDU B slots */
+    n = build_b821_v26(raw, 30, 640000, 9, 0, tpad, sizeof(tpad), 1500);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && p.truncated);
+
+    n = build_b821_v26(raw, 10, 627264, 4, 2, a2, sizeof(a2), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(!p.emit);
+
+    n = build_b821_v26(raw, 20, 633984, 9, 2, b2, sizeof(b2), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(!p.emit);
+
+    n = build_b821_v26(raw, 10, 627264, 4, 7, a7, sizeof(a7), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && !p.incomplete_segments && p.missing_mask == 0 && p.seg_mask == 0x03);
+    assert(p.payload_len == 8);
+    assert(memcmp(p.payload, "\x11\x12\x13\x14\x15\x16\x17\x18", 8) == 0);
+
+    n = build_b821_v26(raw, 20, 633984, 9, 7, b7, sizeof(b7), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && !p.incomplete_segments && p.missing_mask == 0 && p.seg_mask == 0x03);
+    assert(p.payload_len == 6);
+    assert(memcmp(p.payload, "\x21\x22\x23\x24\x25\x26", 6) == 0);
+
+    /* Gap detection: seg 1 + seg 3 (missing seg 2) + seg 7 */
+    n = build_b821_v26(raw, 50, 627264, 4, 1, a1, sizeof(a1), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p); assert(!p.emit);
+    n = build_b821_v26(raw, 50, 627264, 4, 3, a2, sizeof(a2), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p); assert(!p.emit);
+    n = build_b821_v26(raw, 50, 627264, 4, 7, a7, sizeof(a7), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && p.incomplete_segments && p.seg_mask == 0x05 && p.missing_mask == 0x02);
+    assert(p.payload_len == 2 && memcmp(p.payload, a7, 2) == 0);
+
+    /* Missing leading segment: seg 2 + seg 7 */
+    n = build_b821_v26(raw, 60, 627264, 4, 2, a2, sizeof(a2), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p); assert(!p.emit);
+    n = build_b821_v26(raw, 60, 627264, 4, 7, a7, sizeof(a7), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && p.incomplete_segments && p.seg_mask == 0x02 && p.missing_mask == 0x01);
+
+    /* 5-context LRU eviction check */
+    memset(asm_nr, 0, sizeof(*asm_nr));
+    for (uint16_t pci = 1; pci <= 5; pci++) {
+        n = build_b821_v26(raw, pci, 627264, 4, 1, a1, sizeof(a1), 0);
+        memset(&p, 0, sizeof(p)); p.emit = true;
+        sig_parse_rrc(&src, raw, n, asm_nr, &p); assert(!p.emit);
+    }
+    n = build_b821_v26(raw, 1, 627264, 4, 7, a7, sizeof(a7), 0);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&src, raw, n, asm_nr, &p);
+    assert(p.emit && p.incomplete_segments && p.missing_mask == 0x01);
+    for (uint16_t pci = 2; pci <= 5; pci++) {
+        n = build_b821_v26(raw, pci, 627264, 4, 7, a7, sizeof(a7), 0);
+        memset(&p, 0, sizeof(p)); p.emit = true;
+        sig_parse_rrc(&src, raw, n, asm_nr, &p);
+        assert(p.emit && !p.incomplete_segments && p.payload_len == 5);
+    }
+    free(asm_nr);
+}
+
+static void test_truncated_prefixes(void) {
+    uint8_t resp[0x40c];
+    SigSource nr_src = { 0xB821, 0, "NR", "RRC", "unknown", 0, {0} };
+    SigSource lte_src = { 0xB0C0, 0, "LTE", "RRC", "unknown", 0, {0} };
+    SigAssembler *a = calloc(1, sizeof(SigAssembler));
+    assert(a);
+
+    g_mock_mode = 1;
+    int len = sig_fetch_zlog(NULL, fake_qmi_send, 0xB821, 0, resp);
+    assert(len == SIG_ZLOG_MAX);
+    SigParsed p = { .emit = true };
+    sig_parse_rrc(&nr_src, resp + 8, (size_t)len, a, &p);
+    assert(p.truncated && p.version == 0x1c && p.pci == 100 && p.pdu_id == 11);
+    assert(p.declared_payload_len == 1521 && p.payload_len == SIG_ZLOG_MAX - 47);
+
+    g_mock_mode = 2;
+    len = sig_fetch_zlog(NULL, fake_qmi_send, 0xB821, 0, resp);
+    assert(len == SIG_ZLOG_MAX);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&nr_src, resp + 8, (size_t)len, a, &p);
+    assert(p.truncated && p.version == 0x14 && p.pdu_id == 4);
+    assert(p.declared_payload_len == 1236 && p.payload_len == SIG_ZLOG_MAX - 44);
+
+    g_mock_mode = 3;
+    len = sig_fetch_zlog(NULL, fake_qmi_send, 0xB0C0, 0, resp);
+    assert(len == SIG_ZLOG_MAX);
+    memset(&p, 0, sizeof(p)); p.emit = true;
+    sig_parse_rrc(&lte_src, resp + 8, (size_t)len, a, &p);
+    assert(p.truncated && p.version == 30 && p.pdu_id == 9);
+    assert(p.declared_payload_len == 1260 && p.payload_len == SIG_ZLOG_MAX - 36);
+
+    g_mock_mode = 4;
+    len = sig_fetch_zlog(NULL, fake_qmi_send, 0xB821, 0, resp);
+    assert(len == -2);
+    free(a);
+}
+
+typedef struct {
+    SigWakeState *wake;
+    bool woken;
+    bool prefer_ambr;
+} WakeArg;
+
+static void *wake_waiter(void *arg) {
+    WakeArg *wa = arg;
+    wa->woken = sig_wake_wait_us(wa->wake, 500000, &wa->prefer_ambr);
+    return NULL;
+}
+
+static void test_diag_aux_and_correlation(const char *out_jsonl, const char *status_json) {
+    SigDiagAuxCtx *ctx = calloc(1, sizeof(SigDiagAuxCtx));
+    assert(ctx);
+    pthread_mutex_init(&ctx->lock, NULL);
+
+    /* 1. O(1) hash dedup + FIFO 1024-entry eviction stress + 1024-entry queue capacity */
+    for (uint32_t seq = 1; seq <= 5000; seq++) {
+        sig_diag_aux_enqueue(ctx, 0xB821, (uint16_t)(40 + (seq % 200)), seq);
+        if (ctx->count >= 512) {
+            ctx->head = (ctx->head + 256) % SIG_DIAG_QUEUE_CAP;
+            ctx->count -= 256;
+        }
+    }
+    size_t before = ctx->count;
+    for (uint32_t seq = 5000 - SIG_DIAG_EMIT_CAP + 1; seq <= 5000; seq++) {
+        sig_diag_aux_enqueue(ctx, 0xB821, (uint16_t)(40 + (seq % 200)), seq);
+    }
+    assert(ctx->count == before); /* All recent 1024 deduplicated */
+    sig_diag_aux_enqueue(ctx, 0xB821, (uint16_t)(40 + (1 % 200)), 1);
+    assert(ctx->count == before + 1); /* Evicted seq=1 treated as fresh */
+
+    /* Queue cap 1024 check */
+    ctx->head = 0; ctx->count = 0; ctx->dropped = 0;
+    for (uint32_t seq = 10001; seq <= 11024; seq++) {
+        sig_diag_aux_enqueue(ctx, 0xB80B, 52, seq);
+    }
+    assert(ctx->count == 1024 && ctx->dropped == 0);
+    sig_diag_aux_enqueue(ctx, 0xB80B, 52, 11025);
+    assert(ctx->count == 1024 && ctx->dropped == 1);
+
+    /* 2. Non-HDLC callback + wake signal + 0x7e payload inside encrypted 0x9e */
+    memset(ctx, 0, sizeof(*ctx));
+    pthread_mutex_init(&ctx->lock, NULL);
+    SigWakeState wake;
+    sig_wake_init(&wake);
+    ctx->wake = &wake;
+
+    WakeArg wa = { .wake = &wake, .woken = false, .prefer_ambr = false };
+    pthread_t wtid;
+    assert(pthread_create(&wtid, NULL, wake_waiter, &wa) == 0);
+    usleep(10000);
+
+    uint8_t batch[16 + 28 + 28];
+    memset(batch, 0, sizeof(batch));
+    uint8_t ack[16] = {0x73, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x0b};
+    uint8_t f1[28] = {0};
+    f1[0] = 0x9e; f1[12] = 77; f1[20] = 8; f1[22] = 0x0b; f1[23] = 0xb8; f1[24] = 0x7e;
+    uint8_t f2[28] = {0};
+    f2[0] = 0x9e; f2[12] = 78; f2[20] = 8; f2[22] = 0x00; f2[23] = 0xb8; /* B800 AMBR */
+    memcpy(batch, ack, 16);
+    memcpy(batch + 16, f1, 28);
+    memcpy(batch + 44, f2, 28);
+    sig_diag_aux_cb(batch, sizeof(batch), ctx);
+    pthread_join(wtid, NULL);
+    assert(wa.woken && wa.prefer_ambr);
+    assert(ctx->valid_frames == 3 && ctx->mask_acks == 1 && ctx->count == 2);
+
+    /* 3. 0x98 + 0x10 LTE plaintext unwrapping pushes to SigRawRing */
+    SigRawRing ring;
+    assert(sig_ring_init(&ring, &wake));
+    ctx->ring = &ring;
+    ctx->include_lte = true;
+    uint8_t ext[8 + 20] = {0};
+    ext[0] = 0x98; ext[1] = 1;
+    uint8_t *p10 = ext + 8;
+    p10[0] = 0x10;
+    p10[2] = 16; p10[4] = 16;   /* item_len = 16 */
+    p10[6] = 0xec; p10[7] = 0xb0; /* B0EC LTE EMM */
+    p10[8] = 1;                   /* qxdm_ts */
+    sig_diag_aux_cb(ext, sizeof(ext), ctx);
+    assert(ring.count == 1 && ring.slots[ring.head].kind == SIG_SLOT_DCI_RECORD);
+    assert(ring.slots[ring.head].log_id == 0xB0EC);
+    ring.count = 0; ring.head = 0;
+
+    /* 4. Consumer thread ZLOG <-> DIAG_AUX correlation + dropped_in_zlog marking */
+    memset(ctx, 0, sizeof(*ctx));
+    pthread_mutex_init(&ctx->lock, NULL);
+    ctx->wake = &wake;
+    ctx->ring = &ring;
+    static SigSource sources[] = {
+        { 0xB80A, 0, "NR", "5GMM", "downlink", 0, {0} },
+        { 0xB821, 0, "NR", "RRC",  "downlink", 0, {0} },
+    };
+    SigCapture cap = { .id = "corr-test", .capture_mode = "nr", .max_records = 20, .ready = true, .diag_enabled = true };
+    FILE *out = fopen(out_jsonl, "w");
+    assert(out);
+    SigConsumerCtx cons = {
+        .ring = &ring, .cap = &cap, .sources = sources, .nsrc = 2, .out = out,
+        .status_json = status_json, .started = time(NULL), .duration_sec = 5,
+        .want_nr = true, .want_lte = false, .want_nas = true, .want_rrc = true,
+        .aux_ctx = ctx, .reason = "completed",
+    };
+    pthread_t ctid;
+    assert(pthread_create(&ctid, NULL, sig_consumer_thread, &cons) == 0);
+
+    uint8_t zbuf[120];
+    uint8_t asn[2] = {0x00, 0x00}; /* BCCH_DL_SCH SIB1 short prefix */
+    size_t zlen = build_b821_v26(zbuf, 12, 627264, 2, 0, asn, sizeof(asn), 0);
+    zlen = 49; /* pad exact zlen = 49 */
+    zbuf[0] = (uint8_t)zlen; zbuf[1] = 0;
+    uint64_t now = monotonic_ms();
+    assert(sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, 0, 0xB821, 0, 1, now, 1000, zbuf, zlen));
+    usleep(30000);
+    /* Push matching 0x9e (same B821, len 49, diag_seq=101) and dropped 0x9e (B80A, len 30, diag_seq=102) */
+    pthread_mutex_lock(&ctx->lock);
+    sig_diag_aux_enqueue(ctx, 0xB821, (uint16_t)zlen, 101);
+    sig_diag_aux_enqueue(ctx, 0xB80A, 30, 102);
+    pthread_mutex_unlock(&ctx->lock);
+
+    usleep(120000);
+    pthread_mutex_lock(&ring.lock);
+    ring.producer_done = true;
+    pthread_cond_signal(&ring.not_empty);
+    pthread_mutex_unlock(&ring.lock);
+    pthread_join(ctid, NULL);
+    fclose(out);
+
+    assert(cap.diag_observed == 2 && cap.zlog_matched == 1 && cap.zlog_missed == 1);
+    assert(cap.count == 2);
+    assert(sig_write_status(&cap, status_json, false, time(NULL), 1, cap.count, cons.fragments,
+                            cons.errors, cons.truncated_errors, cons.raw_bytes, cons.reason));
+    sig_ring_destroy(&ring);
+    sig_wake_destroy(&wake);
+    pthread_mutex_destroy(&ctx->lock);
+    free(ctx);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    test_multi_slot_assembler();
+    test_truncated_prefixes();
+    test_diag_aux_and_correlation(argv[1], argv[2]);
+    puts("signaling-improvements-regression passed");
+    return 0;
+}

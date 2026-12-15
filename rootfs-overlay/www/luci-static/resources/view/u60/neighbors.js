@@ -95,12 +95,12 @@ function sigModeLabel(mode) {
 
 function sigModeHint(mode) {
 	return ({
-		all: '最高频全量采集 4G/5G RRC 与 NAS；高速信令突发时 RRC 可能覆盖共享槽位中的同毫秒明文 NAS。',
-		nas: '仅抓取独立 NAS 钩子（B80A/B80B/B800/B0EC/B0ED/B0E2/B0E3）以防被 RRC 覆写；注意：仅随 rrcSetupComplete/ULInformationTransfer 携带且未单独触发 NAS 钩子的 NAS 需用全量模式抓取',
-		rrc: '仅抓取 4G/5G RRC 空口信令（B821/B0C0），减少非空口轮询占用。',
+		all: '全量采集 4G/5G RRC 与 NAS（4G 自动走 DCI 明文队列，5G 走 QMI ZLOG + DIAG 漏包哨兵；5G 高速突发时 NR RRC 仍可能覆写共享槽内同毫秒明文 NAS）。',
+		nas: '仅抓取独立 NAS 钩子（5G B80A/B80B/B800 独占 ZLOG 防被 NR RRC 覆写 + 4G DCI NAS）；注：仅随 NR rrcSetupComplete/ULInformationTransfer 携带且未单触 NAS 钩子的消息需用全量模式。',
+		rrc: '仅抓取 4G/5G RRC 空口信令（5G ZLOG B821 + 4G DCI B0C0），减少非空口轮询占用。',
 		nr: '仅抓取 5G NR 制式信令（NR RRC + 5GMM/5GSM），屏蔽 4G LTE 噪声。',
-		lte: '仅抓取 4G LTE 制式信令（LTE RRC + EMM/ESM），屏蔽 5G NR 噪声。'
-	})[mode] || '最高频全量采集 4G/5G RRC 与 NAS。';
+		lte: '仅抓取 4G LTE 制式信令（纯 DCI 明文队列，无 1016 B 上限且零 QMI 轮询开销）。'
+	})[mode] || '全量采集 4G/5G RRC 与 NAS。';
 }
 
 function hexDump(hex) {
@@ -512,8 +512,10 @@ return view.extend({
 		if (stats) {
 			stats.textContent = '模式 ' + sigModeLabel(activeMode) + '  ·  已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
-				(st.diag_enabled ? ('  ·  DIAG 回调 ' + Number(st.diag_callbacks || 0) + ' / 有效帧 ' + Number(st.diag_valid_frames || 0) + ' / 记录 ' + Number(st.diag_observed || 0)) : '') +
-				(st.diag_enabled && st.diag_mask_acks != null ? ('  ·  掩码应答 ' + Number(st.diag_mask_acks) + ' / 拒绝 ' + Number(st.diag_mask_rejected || 0)) : '') +
+				(st.dci_enabled ? ('  ·  4G DCI ' + Number(st.dci_records || 0) + ' 条') : '') +
+				(st.diag_enabled ? ('  ·  5G DIAG 观测 ' + Number(st.diag_observed || 0) + '（已匹配 ' + Number(st.zlog_matched || 0) + ' / 覆写漏采 ' + Number(st.zlog_missed || 0) + '）') : '') +
+				(st.poll_p99_us ? ('  ·  轮询 P99 ' + Number(st.poll_p99_us) + ' µs') : '') +
+				(st.ring_dropped ? ('  ·  环队列丢弃 ' + Number(st.ring_dropped)) : '') +
 				(st.diag_queue_dropped ? ('  ·  DIAG 队列丢弃 ' + Number(st.diag_queue_dropped)) : '') +
 				(st.diag_shutdown_timeout ? '  ·  DIAG 退出超时' : '') +
 				(running && Number(st.duration_sec || 0) > 0 ? ('  ·  剩余 ' + Number(st.remaining_sec || 0) + ' 秒') : '');
@@ -574,7 +576,7 @@ return view.extend({
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.nas_decrypted, r.security_header_type, r.diag_seq, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.nas_decrypted, r.security_header_type, r.diag_seq, r.dropped_in_zlog, r.incomplete_segments, r.source, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -631,9 +633,13 @@ return view.extend({
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
 					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
-					r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ])
+					r.dropped_in_zlog ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ 'ZLOG 覆写漏采' ])
+						: (r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ])
+						: (r.incomplete_segments ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;', 'title': 'missing_mask=0x' + Number(r.missing_mask || 0).toString(16) }, [ '分段缺片' ])
+						: (r.truncated ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '已截断' ])
 						: (isDecrypted ? E('span', { 'class': 'u60-ns-pill ok', 'style': 'margin-left:6px;' }, [ '已解密' ])
-						: (isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;', 'title': r.security_header_label || '' }, [ encPillText ]) : '')),
+						: (isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;', 'title': r.security_header_label || '' }, [ encPillText ]) : ''))))),
+					r.source === 'diag_dci' ? E('span', { 'class': 'u60-ns-pill blue', 'style': 'margin-left:6px;' }, [ 'DCI' ]) : '',
 					r.inferred_name ? E('div', {}, [ '时序提示 · ' + r.inferred_name ]) : ''
 				]),
 				E('td', { 'class': 'td u60-ns-mono' }, [
@@ -809,9 +815,10 @@ return view.extend({
 		metaItems.push(
 			metaBox('制式 / 方向', present(rec.rat) + ' · ' + (rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : present(rec.direction)))),
 			metaBox('协议层 / 信道', present(rec.layer) + ' / ' + present(rec.channel)),
-			metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id)),
+			metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id) + (rec.source === 'diag_dci' ? ' · 4G DCI' : '')),
 			metaBox('PCI / ARFCN', (rec.pci || rec.arfcn) ? (present(rec.pci) + ' / ' + present(rec.arfcn)) : '--'),
 			...(rec.diag_observed ? [metaBox('DIAG 序号', rec.diag_seq), metaBox('DIAG 日志项长度', rec.diag_item_len ?? rec.declared_payload_len)] : [metaBox('净载荷长度', payloadLength)]),
+			...(rec.incomplete_segments ? [metaBox('分段掩码 / 缺片', '0x' + Number(rec.seg_mask || 0).toString(16) + ' / 缺 0x' + Number(rec.missing_mask || 0).toString(16))] : []),
 			metaBox('ASN.1 / 解码器', present(detail.asn1_type || detail.decoder || detail.decoder_class))
 		);
 
@@ -1342,7 +1349,7 @@ return view.extend({
 				E('table', { 'id': 'u60-sig-table', 'class': 'table u60-ns-tbl' })
 			]),
 			E('div', { 'style': 'font-size:11.5px;opacity:.72;line-height:1.6;' }, [
-				'说明：信令抓取期间以最高频无休眠轮询 SDX75 ZTE QMI zlog 通道及专槽，捕获 4G/5G RRC 与 NAS 信令；原始字节落盘至 /tmp/u60-signaling.jsonl 后由常驻 pycrate 引擎解码并缓存。可通过上方「采集模式」切换全量 / 仅明文 NAS / 仅 RRC / 单制式以降低共享槽位覆写或精简输出。'
+				'说明：4G LTE 信令通过 libdiag DCI 明文队列无损采集（无 1016 B 截断限制）；5G NR 通过高频解耦轮询 SDX75 ZTE QMI zlog 通道及专槽采集，并由 DIAG 漏包哨兵精准标记单槽覆写；原始字节落盘至 /tmp/u60-signaling.jsonl 后由常驻 pycrate 引擎解码并缓存。可通过上方「采集模式」切换全量 / 仅明文 NAS（防 5G 共享槽覆写）/ 仅 RRC / 单制式。'
 			])
 		]);
 

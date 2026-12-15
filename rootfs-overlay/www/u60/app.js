@@ -1391,12 +1391,12 @@
 
   function sigModeHint(mode) {
     return ({
-      all: '最高频抓取全部 4G/5G RRC 与 NAS（高速突发下 RRC 可能覆盖共享槽位中的明文 NAS）',
-      nas: '仅抓取独立 NAS 钩子（B80A/B80B/B800/B0EC/B0ED/B0E2/B0E3）以防被 RRC 覆写；注意：仅随 rrcSetupComplete/ULInformationTransfer 携带的 NAS 需用全量模式抓取',
-      rrc: '仅捕获 4G/5G RRC 空口信令（B821/B0C0），减少非空口轮询开销',
+      all: '全量抓取 4G/5G RRC 与 NAS（4G 自动走 DCI 明文队列；5G 突发下 NR RRC 仍可能覆写共享槽内同毫秒明文 NAS）',
+      nas: '仅抓取独立 NAS 钩子（5G B80A/B80B/B800 独占 ZLOG 防 RRC 覆写 + 4G DCI NAS）；仅随 NR rrcSetupComplete/ULInformationTransfer 携带的 NAS 需用全量模式',
+      rrc: '仅捕获 4G/5G RRC 空口信令（5G ZLOG B821 + 4G DCI B0C0），减少非空口轮询开销',
       nr: '仅捕获 5G NR（NR RRC + 5GMM/5GSM），排除 4G 干扰',
-      lte: '仅捕获 4G LTE（LTE RRC + EMM/ESM），排除 5G 干扰'
-    })[mode] || '最高频抓取全部 4G/5G RRC 与 NAS';
+      lte: '仅捕获 4G LTE（纯 DCI 明文队列，无 1016 B 截断且零 QMI 轮询开销）'
+    })[mode] || '全量抓取 4G/5G RRC 与 NAS';
   }
 
   function fmtHexDump(hex) {
@@ -1520,10 +1520,17 @@
       const encLabel = r.security_header_type === 4
         ? 'SHT=4 新上下文加密'
         : (r.security_header_type === 2 ? 'SHT=2 加密' : '加密头');
-      const statusBadge = r.diag_observed
+      const statusBadge = r.dropped_in_zlog
+        ? '<span class="badge b-amber">ZLOG 覆写漏采</span>'
+        : (r.diag_observed
         ? '<span class="badge b-gray">仅 DIAG 日志头</span>'
+        : (r.incomplete_segments
+        ? `<span class="badge b-amber" title="missing_mask=0x${Number(r.missing_mask || 0).toString(16)}">分段缺片</span>`
+        : (r.truncated
+        ? '<span class="badge b-amber">已截断</span>'
         : (isDecrypted ? '<span class="badge b-green">已解密</span>'
-        : (isEnc ? `<span class="badge b-amber" title="${esc(r.security_header_label || '')}">${encLabel}</span>` : ''));
+        : (isEnc ? `<span class="badge b-amber" title="${esc(r.security_header_label || '')}">${encLabel}</span>` : '')))));
+      const chanBadge = r.source === 'diag_dci' ? '<span class="badge b-blue">DCI</span>' : '';
       return `
         <div class="sig-item" data-seq="${r.seq}">
           <div class="row-between">
@@ -1532,7 +1539,7 @@
               <span class="badge ${r.rat === 'NR' ? 'b-purp' : 'b-blue'}">${esc(r.rat || '--')}</span>
               ${dirBadge}
               <span class="sig-mono" style="color:#cbd5e1;">${esc((r.layer || '--') + ' / ' + (r.channel || '--'))}</span>
-              ${statusBadge}
+              ${statusBadge}${chanBadge}
             </div>
             <span class="sig-mono muted">${esc(fmtSigTime(r.ts_ms))}</span>
           </div>
@@ -1634,7 +1641,8 @@
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
           ${shtLabel ? `<div class="sig-meta-cell"><small>NAS 安全头 (SHT)</small><span>${esc(shtLabel)}</span></div>` : ''}
           <div class="sig-meta-cell"><small>PCI / ARFCN</small><span class="sig-mono">${(rec.pci || rec.arfcn) ? esc((rec.pci ?? '--') + ' / ' + (rec.arfcn ?? '--')) : '--'}</span></div>
-          <div class="sig-meta-cell"><small>LogID / 长度</small><span class="sig-mono">0x${esc(rec.log_id || '--')} · ${esc(rec.diag_observed ? '载荷不可用' : payloadLength)}</span></div>
+          <div class="sig-meta-cell"><small>LogID / 长度</small><span class="sig-mono">0x${esc(rec.log_id || '--')}${rec.source === 'diag_dci' ? ' (DCI)' : ''} · ${esc(rec.diag_observed ? '载荷不可用' : payloadLength)}</span></div>
+          ${rec.incomplete_segments ? `<div class="sig-meta-cell"><small>分段 / 缺片</small><span class="sig-mono">0x${Number(rec.seg_mask || 0).toString(16)} / 缺 0x${Number(rec.missing_mask || 0).toString(16)}</span></div>` : ''}
         </div>
         ${rec.diag_observed && rec.diag_seq != null ? `<div class="muted">DIAG 序号 ${esc(String(rec.diag_seq))}${(rec.diag_item_len ?? rec.declared_payload_len) != null ? ` · 日志项长度 ${Number(rec.diag_item_len ?? rec.declared_payload_len)} B` : ''}</div>` : ''}
         ${warnMsg ? `<div class="sig-warn-banner">${esc(warnMsg)}</div>` : ''}
@@ -1697,13 +1705,14 @@
     }
     const statEl = document.getElementById('sig-live-stats');
     if (statEl) {
+      const dci = st.dci_enabled ? ` · 4G DCI ${Number(st.dci_records || 0)} 条` : '';
       const diag = st.diag_enabled
-        ? ` · DIAG 回调 ${Number(st.diag_callbacks || 0)} / 有效帧 ${Number(st.diag_valid_frames || 0)} / 记录 ${Number(st.diag_observed || 0)}` : '';
-      const mask = st.diag_enabled && st.diag_mask_acks != null
-        ? ` · 掩码应答 ${Number(st.diag_mask_acks)} / 拒绝 ${Number(st.diag_mask_rejected || 0)}` : '';
+        ? ` · 5G DIAG 观测 ${Number(st.diag_observed || 0)}（匹配 ${Number(st.zlog_matched || 0)} / 漏采 ${Number(st.zlog_missed || 0)}）` : '';
+      const p99 = st.poll_p99_us ? ` · P99 ${Number(st.poll_p99_us)}µs` : '';
+      const rdrop = st.ring_dropped ? ` · 环丢弃 ${Number(st.ring_dropped)}` : '';
       const dropped = st.diag_queue_dropped ? ` · DIAG 队列丢弃 ${Number(st.diag_queue_dropped)}` : '';
       const shutdown = st.diag_shutdown_timeout ? ' · DIAG 退出超时' : '';
-      statEl.textContent = `模式 ${sigModeLabel(activeMode)} · 已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${diag}${mask}${dropped}${shutdown}`;
+      statEl.textContent = `模式 ${sigModeLabel(activeMode)} · 已捕获 ${Number(st.count || 0)} 条 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${dci}${diag}${p99}${rdrop}${dropped}${shutdown}`;
     }
     const decEl = document.getElementById('sig-dec-pill');
     if (decEl) {

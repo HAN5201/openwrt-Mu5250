@@ -1292,7 +1292,7 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		sig_worker_start();
-		spawn_detached(`U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		spawn_detached(`U60_SIGNALING_DIAG_AUX=1 U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
 		for (let i = 0; i < 80; i++) {
 			sleep(100);
@@ -1347,8 +1347,10 @@ if (cmd == 'signaling') {
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
 					length: int(r.length || 0, 10),
 					truncated: r.truncated, declared_payload_len: r.declared_payload_len,
+					incomplete_segments: r.incomplete_segments, seg_mask: r.seg_mask, missing_mask: r.missing_mask,
 					source: r.source, nas_encrypted: r.nas_encrypted, nas_decrypted: r.nas_decrypted,
-					diag_observed: r.diag_observed, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
+					diag_observed: r.diag_observed, dropped_in_zlog: r.dropped_in_zlog,
+					diag_matched: r.diag_matched, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
 		}
@@ -1389,7 +1391,7 @@ if (cmd == 'signaling') {
 				ok: true, record: rec,
 				detail: {
 					decoded: false, reason: rec.diag_observed ? 'diag_metadata_only' : 'decoder_unavailable',
-					message: rec.diag_observed ? '仅采集到 DIAG 日志头，消息载荷不可用。' : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
+					message: rec.diag_observed ? (rec.dropped_in_zlog ? 'DIAG 观测到该信令，但 ZLOG 单槽在轮询前已被覆盖（载荷不可用）。' : '仅采集到 DIAG 日志头，消息载荷不可用。') : '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
 				}
 			}));
 			exit(0);
