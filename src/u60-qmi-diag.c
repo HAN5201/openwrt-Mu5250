@@ -4447,6 +4447,77 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     }
 }
 
+/* Optional diagnostics. Single producer until join; serialize only at the
+ * final status write. No payloads, allocation or file I/O in the poll loop. */
+#define SIG_SLOW_GAP_US 5000u
+#define SIG_TRACE_CAP 128u
+#define SIG_TRACE_STEPS 8u
+typedef struct {
+    uint64_t start, end;
+    uint16_t id;
+    uint8_t type;
+    int result;
+} SigTraceStep;
+typedef struct {
+    uint64_t from, gap, query_us, wait_us;
+    unsigned count;
+    bool warm;
+    SigTraceStep steps[SIG_TRACE_STEPS];
+} SigTraceGap;
+typedef struct {
+    SigTraceGap current, gaps[SIG_TRACE_CAP];
+    unsigned slow, used, paired_wakes;
+} SigTrace;
+
+static void sig_trace_read(SigTrace *tr, uint16_t id, uint8_t type, int result,
+                           uint64_t start, uint64_t end, bool warm) {
+    SigTraceGap *g = &tr->current;
+    if (g->from) {
+        g->query_us += end - start;
+        g->warm |= warm;
+        if (g->count < SIG_TRACE_STEPS)
+            g->steps[g->count] = (SigTraceStep){start, end, id, type, result};
+        g->count++;
+    }
+    if (type || result < 0) return;
+    if (g->from && end - g->from >= SIG_SLOW_GAP_US) {
+        g->gap = end - g->from;
+        tr->slow++;
+        /* Bound memory, retaining the longest gaps even under overload. */
+        if (tr->used < SIG_TRACE_CAP) tr->gaps[tr->used++] = *g;
+        else {
+            unsigned min = 0;
+            for (unsigned i = 1; i < tr->used; i++)
+                if (tr->gaps[i].gap < tr->gaps[min].gap) min = i;
+            if (g->gap > tr->gaps[min].gap) tr->gaps[min] = *g;
+        }
+    }
+    g->from = end;
+    g->wait_us = g->query_us = g->count = 0;
+    g->warm = false;
+}
+
+static void sig_trace_json(FILE *fp, const SigTrace *tr) {
+    fprintf(fp, ",\"slow_gap_threshold_us\":%u,\"slow_gap_count\":%u,\"ambr_wakes\":%u,\"slow_gaps\":[",
+            SIG_SLOW_GAP_US, tr->slow, tr->paired_wakes);
+    for (unsigned i = 0; i < tr->used; i++) {
+        const SigTraceGap *g = &tr->gaps[i];
+        fprintf(fp, "%s{\"from_us\":%llu,\"gap_us\":%llu,\"query_us\":%llu,\"wait_us\":%llu,"
+                    "\"warm\":%s,\"count\":%u,\"steps\":[", i ? "," : "",
+                (unsigned long long)g->from, (unsigned long long)g->gap,
+                (unsigned long long)g->query_us, (unsigned long long)g->wait_us,
+                g->warm ? "true" : "false", g->count);
+        for (unsigned j = 0; j < g->count && j < SIG_TRACE_STEPS; j++) {
+            const SigTraceStep *s = &g->steps[j];
+            fprintf(fp, "%s{\"id\":\"%04X\",\"type\":%u,\"offset_us\":%llu,\"duration_us\":%llu,\"result\":%d}",
+                    j ? "," : "", s->id, s->type, (unsigned long long)(s->start - g->from),
+                    (unsigned long long)(s->end - s->start), s->result);
+        }
+        fputs("]}", fp);
+    }
+    fputc(']', fp);
+}
+
 /* One polling producer, one status writer. Never sort on the QRTR path.
  * Totals/maxima are cumulative; quantiles use the latest 1024 observations. */
 #define SIG_TIME_WINDOW 1024u
@@ -4583,6 +4654,8 @@ typedef struct {
     const char *capture_mode;
     const char *profile;
     unsigned idle_us;
+    bool sequential;
+    SigTrace *trace;
     atomic_uint prewarm_count;
     atomic_bool prewarm_active;
     bool ready, failed;
@@ -4664,6 +4737,8 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
     if (remaining < 0) remaining = 0;
     fprintf(fp, "{\"capture_id\":\"%s\",\"capture_mode\":", cap->id);
     sig_json_escape_str(fp, cap->capture_mode ? cap->capture_mode : "all");
+    fprintf(fp, ",\"interleave\":%s", cap->sequential ? "false" : "true");
+    if (!running && cap->trace) sig_trace_json(fp, cap->trace);
     fprintf(fp, ",\"capture_profile\":\"%s\",\"idle_wait_us\":%u,\"prewarm_count\":%u,\"prewarm_active\":%s",
             cap->profile ? cap->profile : "eco", cap->profile ? cap->idle_us : 1500u,
             atomic_load(&cap->prewarm_count), running && atomic_load(&cap->prewarm_active) ? "true" : "false");
@@ -6223,6 +6298,7 @@ static bool sig_prewarm(SigPrewarm *w, SigCapture *cap, int fd, uint64_t now) {
 typedef struct { uint16_t id; uint8_t type; } SigQuery;
 typedef struct {
     SigQuery global, dedicated[3];
+    bool sequential;
     size_t count, next;
     uint64_t last_ms, interval_ms;
 } SigPollPlan;
@@ -6241,7 +6317,8 @@ static SigPollPlan sig_poll_plan(bool nr, bool lte_zlog, bool nas, bool rrc) {
     return p;
 }
 
-/* Always revisit the latest slot before another dedicated query or idle wait.
+/* Normally revisit the latest slot before another dedicated query or idle wait.
+ * The A/B control disables this only for live polls; priming stays identical.
  * Up to three dedicated slots during priming, two for an AMBR wake. */
 static size_t sig_poll_queries(SigPollPlan *p, SigQuery out[7], uint64_t now,
                                bool prime, bool ambr) {
@@ -6257,7 +6334,7 @@ static size_t sig_poll_queries(SigPollPlan *p, SigQuery out[7], uint64_t now,
     out[used++] = p->global;
     for (size_t i = 0; i < n; i++) {
         out[used++] = p->dedicated[first + i];
-        out[used++] = p->global;
+        if (prime || !p->sequential) out[used++] = p->global;
     }
     return used;
 }
@@ -6298,6 +6375,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         return 1;
     }
     cap.capture_mode = mode;
+    const char *interleave = getenv("U60_SIGNALING_INTERLEAVE");
+    cap.sequential = interleave && !strcmp(interleave, "0");
     if (!sig_configure_poll(&cap, getenv("U60_SIGNALING_PROFILE"), getenv("U60_SIGNALING_IDLE_US"))) {
         puts("{\"ok\":false,\"error\":\"invalid_poll_parameters\"}");
         return 1;
@@ -6384,6 +6463,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
      * latest slot regardless of log_id; when 4G LTE runs on plaintext DCI we strip
      * LTE IDs from QMI zlog so the 5G global slot is never overwritten by 4G. */
     SigPollPlan plan = sig_poll_plan(want_nr, want_lte && !cap.dci_enabled, want_nas, want_rrc);
+    plan.sequential = cap.sequential;
     SigQuery poll_queries[7];
     const size_t nqueries = sig_poll_queries(&plan, poll_queries, 0, true, false);
 
@@ -6503,6 +6583,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     (void)last_nr_global_zlog_mono;
     /* Best-effort telemetry. No extra allocations on the polling path. */
     cap.metrics = calloc(1, sizeof(*cap.metrics));
+    const char *trace_opt = getenv("U60_SIGNALING_TRACE_GAPS");
+    if (trace_opt && !strcmp(trace_opt, "1")) cap.trace = calloc(1, sizeof(*cap.trace));
     cap.ready = true;
     if (!sig_write_status(&cap, status_json, true, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, "running")) {
         reason = "status_write_failed";
@@ -6619,6 +6701,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         if (cap.diag_enabled && (warming || !cap.idle_us || sig_in_burst(now_mono, started_mono, last_fresh_mono)))
             sig_wake_before_burst_poll(&wake, &next_woken_ambr);
         size_t nloop = sig_poll_queries(&plan, loop_queries, now_mono, false, next_woken_ambr);
+        if (cap.trace && next_woken_ambr && plan.count >= 2) cap.trace->paired_wakes++;
         next_woken_ambr = false;
 
         for (size_t i = 0; i < nloop && !g_stop && !atomic_load(&ring.consumer_failed); i++) {
@@ -6626,6 +6709,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             uint64_t query_start = sig_mono_us();
             int fetched = sig_fetch_zlog(qmi.client, qmi.send, loop_queries[i].id, loop_queries[i].type, resp);
             uint64_t query_end = sig_mono_us();
+            if (cap.trace) sig_trace_read(cap.trace, loop_queries[i].id, loop_queries[i].type,
+                                          fetched, query_start, query_end, warming);
             if (cap.metrics) sig_measure_query(cap.metrics, loop_queries[i].type, fetched, query_start, query_end);
             uint64_t recv_mono_ms = query_end / 1000ULL;
             if (fetched == -2) {
@@ -6708,20 +6793,27 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         if (!g_stop && !fresh && !atomic_load(&ring.consumer_failed)) {
             if (had_err) {
                 if (cap.metrics) cap.metrics->waited = true;
+                uint64_t before = cap.trace ? sig_mono_us() : 0;
                 sig_wake_wait_us(&wake, 2000, &next_woken_ambr);
+                if (cap.trace) cap.trace->current.wait_us += sig_mono_us() - before;
             } else {
                 uint64_t idle_check_mono = monotonic_ms();
                 bool in_burst = warming || !cap.idle_us || sig_in_burst(idle_check_mono, started_mono, last_fresh_mono);
                 if (in_burst) {
-                    if (elapsed_us >= 0 && elapsed_us < 50)
+                    if (elapsed_us >= 0 && elapsed_us < 50) {
+                        uint64_t before = cap.trace ? sig_mono_us() : 0;
                         usleep(200);
+                        if (cap.trace) cap.trace->current.wait_us += sig_mono_us() - before;
+                    }
                 } else {
                     if (cap.metrics) cap.metrics->waited = true;
                     bool woken_ambr = false;
+                    uint64_t before = cap.trace ? sig_mono_us() : 0;
                     if (sig_wake_wait_us(&wake, cap.idle_us, &woken_ambr)) {
                         last_fresh_mono = monotonic_ms();
                         next_woken_ambr = woken_ambr;
                     }
+                    if (cap.trace) cap.trace->current.wait_us += sig_mono_us() - before;
                 }
             }
         }
@@ -6790,6 +6882,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     if (!sig_write_status(&cap, status_json, false, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, reason)) {
         reason = "status_write_failed"; cap.failed = true;
     }
+    free(cap.trace);
     free(cap.metrics);
     if (shutdown_timeout) {
         /* Live vendor threads may still reference this stack. Do not return,

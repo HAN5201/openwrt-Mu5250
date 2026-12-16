@@ -709,6 +709,12 @@ static void test_profile_and_prewarm(void) {
 static void test_poll_plan(void) {
     SigQuery q[7];
     SigPollPlan p = sig_poll_plan(true, true, true, true);
+    SigPollPlan control = p;
+    control.sequential = true;
+    assert(sig_poll_queries(&control, q, 0, true, false) == 7);
+    assert(sig_poll_queries(&control, q, 100, false, true) == 3);
+    assert(q[0].type == 0 && q[1].type == 1 && q[2].type == 2);
+    assert(sig_poll_queries(&control, q, 110, false, false) == 2 && q[1].type == 1);
     assert(sig_poll_queries(&p, q, 0, true, false) == 7);
     for (size_t i = 0; i < 7; i += 2) assert(q[i].type == 0 && q[i].id == 0xB80B);
     assert(q[1].type == 1 && q[3].type == 2 && q[5].type == 5);
@@ -799,8 +805,30 @@ static void test_ordered_match(void) {
     free(a); free(m);
 }
 
+static void test_slow_chain(void) {
+    SigTrace *tr = calloc(1, sizeof(*tr));
+    assert(tr);
+    sig_trace_read(tr, 0xb80b, 0, 0, 0, 400, false);
+    sig_trace_read(tr, 0xb800, 1, 12, 410, 20410, false);
+    sig_trace_read(tr, 0xb80b, 0, -1, 20420, 20520, true);
+    tr->current.wait_us = 250;
+    sig_trace_read(tr, 0xb80b, 0, 0, 20780, 40780, true);
+    assert(tr->used == 1 && tr->slow == 1);
+    const SigTraceGap *g = &tr->gaps[0];
+    assert(g->from == 400 && g->gap == 40380 && g->query_us == 40100);
+    assert(g->count == 3 && g->steps[0].type == 1 && g->steps[1].result == -1);
+    assert(g->warm && g->wait_us == 250 && tr->current.wait_us == 0);
+    for (unsigned i = 0; i < SIG_TRACE_CAP + 4; i++) {
+        uint64_t start = tr->current.from;
+        sig_trace_read(tr, 0xb80b, 0, 0, start, start + SIG_SLOW_GAP_US, false);
+    }
+    assert(tr->used == SIG_TRACE_CAP && tr->slow == SIG_TRACE_CAP + 5 && g->gap == 40380);
+    free(tr);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    test_slow_chain();
     test_poll_plan();
     test_ordered_match();
     test_profile_and_prewarm();
