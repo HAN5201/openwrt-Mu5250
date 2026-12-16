@@ -1575,7 +1575,7 @@
         ? '<span class="badge b-amber">已截断</span>'
         : (isDecrypted ? '<span class="badge b-green">已解密</span>'
         : (isEnc ? `<span class="badge b-amber" title="${esc(r.security_header_label || '')}">${encLabel}</span>` : '')))));
-      const chanBadge = r.source === 'diag_dci' ? '<span class="badge b-blue">DCI</span>' : '';
+      const chanBadge = window.U60SignalFlow ? `<span class="muted">${esc(window.U60SignalFlow.evidence(r))}</span>` : '';
       return `
         <div class="sig-item" data-seq="${r.seq}">
           <div class="row-between">
@@ -1600,12 +1600,14 @@
   }
 
   function bindSigItemClicks() {
+    const captureIds = new Map(sigItems.map(r => [Number(r.seq), r.capture_id]));
     document.querySelectorAll('.sig-item[data-seq]').forEach(el => {
-      el.onclick = () => openSigDetailSheet(Number(el.dataset.seq));
+      const seq = Number(el.dataset.seq);
+      el.onclick = () => openSigDetailSheet(seq, captureIds.get(seq));
     });
   }
 
-  async function openSigDetailSheet(seq) {
+  async function openSigDetailSheet(seq, captureId) {
     if (!seq || sigDetailBusy) return;
     sigDetailBusy = true;
     const reqId = ++sigDetailReqId;
@@ -1641,6 +1643,9 @@
         return;
       }
       const rec = res.record || {};
+      if (captureId && rec.capture_id !== captureId) {
+        toast('采集会话已切换，请重新选择记录', true); closeSheet(); return;
+      }
       const det = res.detail || {};
       const navList = getFilteredSigItems();
       const idx = navList.findIndex(x => Number(x.seq) === Number(rec.seq));
@@ -1680,7 +1685,9 @@
           ${Array.isArray(rec.five_qi) && rec.five_qi.length ? `<div class="sig-meta-cell"><small>5QI</small><span>${esc(rec.five_qi.join(', '))}</span></div>` : ''}
           ${(det.psi ?? rec.psi) != null ? `<div class="sig-meta-cell"><small>PDU 会话 ID</small><span>${esc(String(det.psi ?? rec.psi))}</span></div>` : ''}
           ${(det.pti ?? rec.pti) != null ? `<div class="sig-meta-cell"><small>PTI</small><span>${esc(String(det.pti ?? rec.pti))}</span></div>` : ''}
-          ${(det.cause_code ?? rec.cause_code) != null ? `<div class="sig-meta-cell"><small>5GSM cause</small><span>#${esc(String(det.cause_code ?? rec.cause_code))} ${esc(det.cause_text || rec.cause_text || '未知原因')}</span></div>` : ''}
+          ${window.U60SignalFlow ? `<div class="sig-meta-cell"><small>来源 / 证据</small><span>${esc(window.U60SignalFlow.evidence({...rec,...det}))}</span></div>` : ''}
+          ${det.rrc_tx != null ? `<div class="sig-meta-cell"><small>RRC 事务 ID</small><span>${esc(String(det.rrc_tx))}</span></div>` : ''}
+          ${(det.cause_code ?? rec.cause_code) != null ? `<div class="sig-meta-cell"><small>NAS 原因码</small><span>#${esc(String(det.cause_code ?? rec.cause_code))} ${esc(det.cause_text || rec.cause_text || '未知原因')}</span></div>` : ''}
           ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调毫秒）</small><span>${esc(String(rec.recv_mono_ms))}</span></div>` : ''}
           <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
@@ -1720,8 +1727,8 @@
         b.onclick = () => renderPane(b.dataset.sdtab);
       });
       document.getElementById('sig-det-close').onclick = closeSheet;
-      if (prevSeq) document.getElementById('sig-prev-btn').onclick = () => openSigDetailSheet(prevSeq);
-      if (nextSeq) document.getElementById('sig-next-btn').onclick = () => openSigDetailSheet(nextSeq);
+      if (prevSeq) document.getElementById('sig-prev-btn').onclick = () => openSigDetailSheet(prevSeq, rec.capture_id);
+      if (nextSeq) document.getElementById('sig-next-btn').onclick = () => openSigDetailSheet(nextSeq, rec.capture_id);
       document.getElementById('sig-copy-btn').onclick = async () => {
         const rawCopy = curDTab === 'hex' ? hexRaw : (curDTab === 'json' ? jsonRaw : (textRaw || jsonRaw));
         const ok = await copyText(rawCopy);
@@ -1832,6 +1839,8 @@
     const expPcapBtn = document.getElementById('sig-export-pcap-btn');
     if (expPcapBtn) expPcapBtn.disabled = !Number(st.count || 0);
     syncSigPciSelect();
+    if (window.U60SignalFlow) window.U60SignalFlow.mount(document.getElementById('sig-flow'),
+      document.getElementById('sig-raw-view'), sigItems, st, openSigDetailSheet);
 
     const shownEl = document.getElementById('sig-shown-cnt');
     const filtered = getFilteredSigItems();
@@ -1841,7 +1850,7 @@
 
     const listEl = document.getElementById('sig-list');
     if (listEl && Date.now() >= sigHoldUntil) {
-      const h = filtered.map(r => `${r.capture_id}:${r.seq}:${r.name}:${r.inferred_name || ''}:${r.security_header_type ?? ''}:${r.nas_decrypted ? 1 : 0}:${r.diag_seq ?? ''}:${r.direction}:${r.length}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
+      const h = filtered.map(r => `${r.capture_id}:${r.seq}:${r.name}:${r.inferred_name || ''}:${r.security_header_type ?? ''}:${r.nas_decrypted ? 1 : 0}:${r.diag_seq ?? ''}:${r.direction}:${r.length}:${r.decoded}:${r.parent_seq}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
       if (h !== lastSigHash) {
         lastSigHash = h;
         listEl.innerHTML = renderSigListHtml();
@@ -2088,6 +2097,8 @@
         </section>
 
         <section class="card">
+          <div id="sig-flow"></div>
+          <div id="sig-raw-view">
           <div class="grid-2" style="margin-bottom:8px;gap:8px;">
             <select id="sig-flt-rat" class="ios-select" style="padding:7px 8px;font-size:13px;">
               <option value="all" ${sigFltRat === 'all' ? 'selected' : ''}>全部制式</option>
@@ -2112,6 +2123,7 @@
           <div class="muted sig-mono" id="sig-shown-cnt" style="margin-bottom:8px;">显示 ${getFilteredSigItems().length} / 最近 ${(sigItems || []).length} 条</div>
           <div id="sig-list" style="display:flex;flex-direction:column;gap:8px;">
             ${renderSigListHtml()}
+          </div>
           </div>
         </section>
       `;
