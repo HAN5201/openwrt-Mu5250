@@ -139,6 +139,15 @@ cd openwrt-Mu5250
 - 运营商下发的 SCC 通常只配置下行（`ul=0`），**上行只走主载波（PCC）**，即使激活 SCC 也不会提升上传速率。
 - 真机实测：下行测速开始约 1 秒内 SCC0 即被激活（`n41 · 60 MHz`，`RSRP` 恢复真实值，下行 `350–790 Mbps`），测速结束约 2 秒后自动去激活；纯上传测速全程保持未激活，上行 `50–98 Mbps` 不受影响。
 
+### 6. 常见问题：为什么 Wi-Fi 7 走 IPAv5.5 硬件加速，而 USB 有线共享默认走内核软件转发？
+这是针对高通 SDX75 底层 `f_gsi` 硬件驱动协议边界与跨平台吞吐/兼容性做出的工程取舍：
+- **Wi-Fi 7（`wlan0` / `wlan2`）已默认启用 `WCN7851 WDI3 (0x46d) <-> IPAv5.5` 硬件加速**：无线客户端的国内直连双栈流量在完成前 5 个包连接跟踪握手后，直接由 Wi-Fi 7 硬件环形队列与 IPAv5.5 协处理器零拷贝转发。
+- **高通 SDX75 原厂内核没有硬件 `gsi.ncm`**：原厂 `5.15.194-perf` 内核的 `CONFIG_USB_F_GSI=y` 硬件 GSI 管道仅支持 `gsi.rndis`（`rndisipam`）与 `gsi.ecm`（`ecmipam`）（以及直通基带的 `gsi.mbim` / `gsi.rmnet`），**不支持 `CDC-NCM`**。
+- **跨平台单配置免驱与速率权衡**：
+  - **当前默认软件 `CDC-NCM`（`functions/ncm.0` -> `usb0` -> `br-lan`）**：唯一能在 **macOS / iOS / iPadOS / Windows 11 / Android 12+ / Linux** 全平台单配置原生免驱的协议，支持 `16 KB` NTB 多包帧聚合与 `qmult=32`，依靠 SDX75 四核 Cortex-A55 软转发实测同样可稳定跑满 **1.2+ Gbps**。
+  - **硬件 `gsi.ecm`（macOS / iOS / Linux 可用）**：虽走 IPA 硬件加速（零 CPU 占用），但 CDC-ECM 协议不支持帧聚合（每个以太网帧占用一次 USB 传输事务），极速通常受限于 **300–500 Mbps**，反而不如软件 `CDC-NCM` 快，且 Windows 无内置驱动。
+  - **硬件 `gsi.rndis`（Windows 可用）**：兼具帧聚合与 IPA 硬件直通（Windows 下可达千兆以上且零 CPU 占用），但 **macOS / iOS / iPadOS 原生完全不支持 RNDIS**。
+
 ---
 
 ## 六、开源协议与免责声明
