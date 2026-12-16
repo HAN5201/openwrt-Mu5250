@@ -280,7 +280,8 @@ if (action == 'status') {
 	respond(200, sh_json('/usr/bin/u60-ctl signaling warm'));
 } else if (action == 'sig_start') {
 	let mode = lc(trim('' + (body.mode ?? q.mode ?? 'all')));
-	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'lte'])) mode = 'all';
+	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'nr_nas', 'nr_rrc', 'lte']))
+		respond(400, { ok: false, error: 'invalid_capture_mode' });
 	let profile = lc(trim('' + (body.profile ?? q.profile ?? 'eco')));
 	let idle = '' + (body.idle_us ?? q.idle_us ?? '');
 	if (!(profile in ['eco', 'balanced', 'performance']) ||
