@@ -1308,7 +1308,7 @@ if (cmd == 'signaling') {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
 			exit(1);
 		}
-		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'lte'])) {
+		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'nr_nas', 'nr_rrc', 'lte'])) {
 			print('{"ok":false,"error":"invalid_capture_mode"}\n');
 			exit(1);
 		}

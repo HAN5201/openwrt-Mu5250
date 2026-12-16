@@ -4588,7 +4588,7 @@ typedef struct {
     bool ready, failed;
     unsigned long long output_bytes;
     unsigned count, max_records, diag_observed, diag_queue_dropped;
-    unsigned diag_callbacks, diag_valid_frames, diag_pending;
+    unsigned diag_callbacks, diag_valid_frames, diag_pending, diag_ambiguous;
     bool diag_enabled, diag_shutdown_timeout;
     bool diag_mask_raw_sent, diag_mask_hdlc_sent;
     int diag_mask_raw_rc, diag_mask_hdlc_rc;
@@ -4685,6 +4685,7 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
                 "\"diag_pending\":%u,\"diag_enabled\":%s,\"diag_shutdown_timeout\":%s",
             cap->diag_observed, cap->diag_queue_dropped, cap->diag_callbacks, cap->diag_valid_frames, cap->diag_pending,
             cap->diag_enabled ? "true" : "false", cap->diag_shutdown_timeout ? "true" : "false");
+    fprintf(fp, ",\"diag_ambiguous\":%u", cap->diag_ambiguous);
     if (cap->diag_mask_raw_sent) fprintf(fp, ",\"diag_mask_raw_rc\":%d", cap->diag_mask_raw_rc);
     if (cap->diag_mask_hdlc_sent) fprintf(fp, ",\"diag_mask_hdlc_rc\":%d", cap->diag_mask_hdlc_rc);
     fprintf(fp, ",\"zlog_rearms\":%u", atomic_load(&cap->zlog_rearms));
@@ -5700,19 +5701,6 @@ static bool sig_source_enabled(const SigSource *src, bool want_nr, bool want_lte
     return true;
 }
 
-#define SIG_ZLOG_RECENT_CAP 256
-#define SIG_DIAG_PEND_CAP   1024
-#define SIG_DIAG_BATCH_CAP  256
-
-typedef struct {
-    uint16_t log_id;
-    uint16_t rlen;
-    uint16_t decl_len;
-    uint64_t mono_ms;
-    bool valid;
-    bool matched;
-} SigZlogRecent;
-
 #ifdef SIG_ENABLE_DIAG_AUX
 #define SIG_CROSS_DEDUP_CAP 128
 typedef struct {
@@ -5767,95 +5755,197 @@ static bool sig_cross_seen(SigConsumerCtx *c, const SigRawSlot *slot, const uint
     return false;
 }
 
-static int sig_diag_zlog_match_score(uint16_t obs_id, uint16_t obs_len, uint64_t obs_mono,
-                                     uint16_t z_id, uint16_t z_len, uint16_t z_decl_len, uint64_t z_mono) {
-    if (obs_id != z_id) return -1;
-    if (obs_mono + 100ULL < z_mono || obs_mono > z_mono + 600ULL) return -1;
-    if (obs_len == z_len) return 0;
-    if (z_len == SIG_ZLOG_MAX) {
-        if (z_decl_len > SIG_ZLOG_MAX && obs_len == z_decl_len) return 1;
-        if (obs_len >= SIG_ZLOG_MAX) return 8;
-    }
-    return -1;
-}
-
-static void sig_correlate_diag_pending(SigConsumerCtx *c,
-                                       SigDiagObservation *pend, size_t *pend_cnt,
-                                       SigZlogRecent *recent, size_t nrecent,
-                                       bool flush_all, const char **stop_reason) {
-    if (!c->cap->diag_enabled || !c->aux_ctx) return;
-
-    /* Scratch storage follows the pending queue in the consumer allocation. */
-    SigDiagObservation *batch = pend + SIG_DIAG_PEND_CAP;
-    size_t popped;
-    do {
-        popped = sig_diag_aux_pop_batch(c->aux_ctx, c->cap, batch, SIG_DIAG_BATCH_CAP);
-        for (size_t i = 0; i < popped; i++) {
-            if (*pend_cnt >= SIG_DIAG_PEND_CAP) {
-                enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, &pend[0], true);
-                if (!sig_write_can_continue(c->cap, wr, stop_reason, &c->errors)) return;
-                memmove(&pend[0], &pend[1], (*pend_cnt - 1) * sizeof(pend[0]));
-                (*pend_cnt)--;
-            }
-            pend[(*pend_cnt)++] = batch[i];
-        }
-    } while (popped == SIG_DIAG_BATCH_CAP);
-
-    uint64_t now_mono = monotonic_ms();
-    size_t write_idx = 0;
-    for (size_t i = 0; i < *pend_cnt; i++) {
-        SigDiagObservation obs = pend[i];
-        int best_idx = -1;
-        int best_score = INT_MAX;
-        uint64_t best_dt = UINT64_MAX;
-        for (size_t k = 0; k < nrecent; k++) {
-            if (!recent[k].valid || recent[k].matched) continue;
-            int sc = sig_diag_zlog_match_score(obs.log_id, obs.item_len, obs.mono_ms,
-                                               recent[k].log_id, recent[k].rlen,
-                                               recent[k].decl_len, recent[k].mono_ms);
-            if (sc < 0) continue;
-            long long signed_dt = (long long)obs.mono_ms - (long long)recent[k].mono_ms;
-            uint64_t dt = (uint64_t)(signed_dt >= 200 ? (signed_dt - 200) : (200 - signed_dt));
-            if (sc < best_score || (sc == best_score && dt < best_dt)) {
-                best_score = sc;
-                best_dt = dt;
-                best_idx = (int)k;
-            }
-        }
-        if (best_idx >= 0) {
-            recent[best_idx].matched = true;
-            sig_note_match(c->cap->metrics, obs.log_id, obs.mono_ms, recent[best_idx].mono_ms);
-            c->cap->diag_observed++;
-            c->cap->zlog_matched++;
-            continue;
-        }
-        if (flush_all || (now_mono >= obs.mono_ms && now_mono - obs.mono_ms >= 350ULL)) {
-            enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, &obs, true);
-            if (wr != SIG_WRITE_OK) {
-                sig_write_can_continue(c->cap, wr, stop_reason, &c->errors);
-                for (size_t rem = i + 1; rem < *pend_cnt; rem++) pend[write_idx++] = pend[rem];
-                *pend_cnt = write_idx;
-                return;
-            }
-            if (c->cap->count >= c->cap->max_records) {
-                *stop_reason = "record_limit";
-                for (size_t rem = i + 1; rem < *pend_cnt; rem++) pend[write_idx++] = pend[rem];
-                *pend_cnt = write_idx;
-                return;
-            }
-            continue;
-        }
-        pend[write_idx++] = obs;
-    }
-    *pend_cnt = write_idx;
-}
 #endif
 
-static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigAssembler *lte_asm,
-                                   SigZlogRecent *recent, size_t *recent_pos,
+/* One bounded alignment per ID, on the consumer only. Queue order breaks
+ * ties within a millisecond; diag_seq may wrap and isn't a host timestamp.
+ * Neither the QRTR thread nor libdiag callback performs alignment. */
+#define SIG_CONSUMER_BATCH 64
+#define SIG_ZLOG_RECENT_CAP 256
+#define SIG_DIAG_PEND_CAP 1024
+
+typedef struct {
+    uint32_t seq;
+    uint64_t diag_ms;
+    bool matched, ambiguous;
+} SigPair;
+
 #ifdef SIG_ENABLE_DIAG_AUX
-                                   SigDiagObservation *pend, size_t *pend_cnt,
+typedef struct {
+    uint16_t log_id, rlen, decl_len;
+    uint64_t mono_ms;
+    SigPair *output; /* non-NULL only while this batch is being aligned */
+} SigZlogRecent;
+
+typedef struct {
+    unsigned pairs, penalty, jitter;
+} SigAlignment;
+
+typedef struct {
+    SigDiagObservation pending[SIG_DIAG_PEND_CAP];
+    size_t np;
+    SigZlogRecent recent[SIG_ZLOG_RECENT_CAP];
+    size_t nz;
+    SigPair pairs[SIG_CONSUMER_BATCH];
+    uint16_t oi[SIG_DIAG_PEND_CAP], zi[SIG_ZLOG_RECENT_CAP];
+    SigAlignment row[SIG_ZLOG_RECENT_CAP + 1];
+    /* Two bits per cell; rolling score row plus 64 KiB traceback. */
+    uint8_t path[SIG_DIAG_PEND_CAP][SIG_ZLOG_RECENT_CAP / 4];
+    bool retired[SIG_DIAG_PEND_CAP];
+    bool paired[SIG_DIAG_PEND_CAP];
+    unsigned delay_ms[SIG_METRIC_IDS];
+} SigMatcher;
+
+static void sig_commit_pair(SigCapture *cap, uint16_t id, uint64_t z_ms, SigPair pair) {
+    sig_note_match(cap->metrics, id, pair.diag_ms, z_ms);
+    cap->diag_observed++;
+    cap->zlog_matched++;
+    if (pair.ambiguous) cap->diag_ambiguous++;
+}
+
+static bool sig_better(SigAlignment a, SigAlignment b) {
+    if (a.pairs != b.pairs) return a.pairs > b.pairs;
+    if (a.penalty != b.penalty) return a.penalty < b.penalty;
+    return a.jitter < b.jitter;
+}
+
+static int sig_pair_cost(const SigDiagObservation *o, const SigZlogRecent *z) {
+    if (o->log_id != z->log_id || o->mono_ms + 100 < z->mono_ms ||
+        o->mono_ms > z->mono_ms + 600) return -1;
+    /* A known original size is stronger evidence than a shared prefix size.
+     * Never associate two explicitly different oversized lengths. */
+    if (z->rlen == SIG_ZLOG_MAX && z->decl_len > z->rlen) {
+        if (o->item_len == z->decl_len) return 0;
+        return o->item_len == z->rlen ? 1 : -1;
+    }
+    return o->item_len == z->rlen ? 0 : -1;
+}
+
+/* Reject crossing assignments. Prefer more pairs, then exact length, then
+ * closeness to this ID's estimated callback delay. Never widen the window. */
+static void sig_align_id(SigMatcher *m, SigCapture *cap, size_t key) {
+    uint16_t id = sig_metric_ids[key];
+    size_t no = 0, nz = 0;
+    for (size_t i = 0; i < m->np; i++)
+        if (m->pending[i].log_id == id && !m->retired[i]) m->oi[no++] = (uint16_t)i;
+    if (!no) return;
+    for (size_t j = 0; j < m->nz; j++)
+        if (m->recent[j].log_id == id) m->zi[nz++] = (uint16_t)j;
+    if (!nz) return;
+    unsigned expected = m->delay_ms[key] ? m->delay_ms[key] - 1 : 200;
+    memset(m->row, 0, (nz + 1) * sizeof(m->row[0]));
+    enum { SKIP_OBS, SKIP_LOG, PAIR };
+    for (size_t i = 0; i < no; i++) {
+        const SigDiagObservation *o = &m->pending[m->oi[i]];
+        SigAlignment diag = {0};
+        for (size_t j = 0; j < nz; j++) {
+            const SigZlogRecent *z = &m->recent[m->zi[j]];
+            SigAlignment up = m->row[j + 1], best = up;
+            unsigned step = SKIP_OBS;
+            if (sig_better(m->row[j], best)) { best = m->row[j]; step = SKIP_LOG; }
+            int cost = sig_pair_cost(o, z);
+            if (cost >= 0) {
+                SigAlignment match = diag;
+                match.pairs++;
+                match.penalty += (unsigned)cost;
+                match.jitter += (unsigned)llabs((long long)o->mono_ms - (long long)z->mono_ms - expected);
+                if (sig_better(match, best)) { best = match; step = PAIR; }
+            }
+            diag = up;
+            m->row[j + 1] = best;
+            unsigned shift = (j % 4) * 2;
+            uint8_t *cell = &m->path[i][j / 4];
+            *cell = (uint8_t)((*cell & ~(3u << shift)) | (step << shift));
+        }
+    }
+    size_t i = no, j = nz, last_o = 0, last_z = 0;
+    unsigned delay_sum = 0, trusted = 0;
+    while (i && j) {
+        unsigned step = (m->path[i-1][(j-1)/4] >> (((j-1)%4)*2)) & 3u;
+        if (step == SKIP_OBS) { i--; continue; }
+        if (step == SKIP_LOG) { j--; continue; }
+        if (!last_o) { last_o = i; last_z = j; }
+        size_t oi = m->oi[--i];
+        SigDiagObservation *o = &m->pending[oi];
+        SigZlogRecent *z = &m->recent[m->zi[--j]];
+        /* Report candidate ambiguity, even when ordering breaks the tie. */
+        bool ambiguous = sig_pair_cost(o, z) != 0;
+        for (size_t k = 0; !ambiguous && k < nz; k++)
+            if (k != j && sig_pair_cost(o, &m->recent[m->zi[k]]) == 0) ambiguous = true;
+        for (size_t k = 0; !ambiguous && k < no; k++)
+            if (k != i && sig_pair_cost(&m->pending[m->oi[k]], z) == 0) ambiguous = true;
+        SigPair pair = {o->diag_seq, o->mono_ms, true, ambiguous};
+        if (z->output) *z->output = pair;
+        else sig_commit_pair(cap, id, z->mono_ms, pair);
+        if (!ambiguous && o->mono_ms >= z->mono_ms) {
+            delay_sum += (unsigned)(o->mono_ms - z->mono_ms);
+            trusted++;
+        }
+        m->paired[oi] = true;
+    }
+    if (trusted) m->delay_ms[key] = (7 * expected + delay_sum / trusted + 4) / 8 + 1;
+    /* A later batch cannot match across a committed pair. Unpaired earlier
+     * observations still get a header at their normal expiry, in FIFO order. */
+    for (size_t k = 0; k < last_z; k++) m->recent[m->zi[k]].log_id = 0;
+    for (size_t k = 0; k < last_o; k++) {
+        size_t oi = m->oi[k];
+        if (m->paired[oi]) m->pending[oi].log_id = 0;
+        m->retired[oi] = true;
+    }
+}
+
+static void sig_align_batch(SigMatcher *m, SigConsumerCtx *c, const SigRawSlot *batch, size_t n) {
+    memset(m->pairs, 0, n * sizeof(m->pairs[0]));
+    size_t popped = sig_diag_aux_pop_batch(c->aux_ctx, c->cap, m->pending + m->np,
+                                           SIG_DIAG_PEND_CAP - m->np);
+    memset(m->retired + m->np, 0, popped * sizeof(m->retired[0]));
+    m->np += popped;
+    memset(m->paired, 0, m->np * sizeof(m->paired[0]));
+    size_t added = 0;
+    for (size_t i = 0; i < n; i++) {
+        const SigRawSlot *s = &batch[i];
+        if (s->kind != SIG_SLOT_ZLOG_RECORD || s->len < 12 ||
+            !sig_diag_aux_id_valid(c->aux_ctx, s->log_id)) continue;
+        if (m->nz == SIG_ZLOG_RECENT_CAP) {
+            memmove(m->recent, m->recent + 1, (--m->nz) * sizeof(m->recent[0]));
+        }
+        m->recent[m->nz++] = (SigZlogRecent){s->log_id, (uint16_t)s->len,
+            sig_le16(s->data), s->recv_mono_ms, &m->pairs[i]};
+        added++;
+    }
+    if (m->np && m->nz && (popped || added)) {
+        for (size_t k = 0; k < SIG_METRIC_IDS; k++) sig_align_id(m, c->cap, k);
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < m->nz; i++) {
+        if (!m->recent[i].log_id) continue;
+        m->recent[i].output = NULL;
+        m->recent[kept++] = m->recent[i];
+    }
+    m->nz = kept;
+}
+
+static void sig_expire_pending(SigMatcher *m, SigConsumerCtx *c, bool flush,
+                               const char **stop_reason) {
+    uint64_t now = monotonic_ms();
+    size_t kept = 0;
+    for (size_t i = 0; i < m->np; i++) {
+        SigDiagObservation *o = &m->pending[i];
+        if (!o->log_id) continue;
+        if (flush || now >= o->mono_ms + 350 || (m->np == SIG_DIAG_PEND_CAP && !i)) {
+            enum SigWriteResult wr = sig_diag_write_observation(c->cap, c->out, o, true);
+            if (!sig_write_can_continue(c->cap, wr, stop_reason, &c->errors)) return;
+        } else {
+            m->pending[kept] = *o;
+            m->retired[kept++] = m->retired[i];
+        }
+    }
+    m->np = kept;
+    c->cap->diag_pending += (unsigned)kept;
+}
 #endif
+static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigAssembler *lte_asm,
+                                   const SigPair *pair,
                                    const SigRawSlot *slot, const char **stop_reason) {
     if (slot->kind == SIG_SLOT_TRUNC_ERR) {
         c->truncated_errors++;
@@ -5875,42 +5965,8 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
         if (slot->kind == SIG_SLOT_DCI_RECORD) stats->dci++;
         if (slot->kind == SIG_SLOT_AUX_RECORD) stats->aux++;
     }
-    uint16_t raw_decl_len = (rlen >= 2) ? sig_le16(raw) : (uint16_t)rlen;
-    bool has_matched_diag = false;
-    uint32_t matched_diag_seq = 0;
 #ifdef SIG_ENABLE_DIAG_AUX
-    if (c->cap->diag_enabled && c->aux_ctx && slot->kind == SIG_SLOT_ZLOG_RECORD &&
-        sig_diag_aux_id_valid(c->aux_ctx, src->log_id)) {
-        int best_idx = -1;
-        int best_score = INT_MAX;
-        for (size_t i = 0; i < *pend_cnt; i++) {
-            int sc = sig_diag_zlog_match_score(pend[i].log_id, pend[i].item_len, pend[i].mono_ms,
-                                               src->log_id, (uint16_t)rlen, raw_decl_len,
-                                               slot->recv_mono_ms);
-            if (sc >= 0 && sc < best_score) {
-                best_score = sc;
-                best_idx = (int)i;
-            }
-        }
-        if (best_idx >= 0) {
-            has_matched_diag = true;
-            matched_diag_seq = pend[best_idx].diag_seq;
-            sig_note_match(c->cap->metrics, src->log_id, pend[best_idx].mono_ms, slot->recv_mono_ms);
-            c->cap->diag_observed++;
-            c->cap->zlog_matched++;
-            memmove(&pend[best_idx], &pend[best_idx + 1],
-                    (*pend_cnt - (size_t)best_idx - 1) * sizeof(pend[0]));
-            (*pend_cnt)--;
-        } else {
-            recent[*recent_pos].log_id = src->log_id;
-            recent[*recent_pos].rlen = (uint16_t)rlen;
-            recent[*recent_pos].decl_len = raw_decl_len;
-            recent[*recent_pos].mono_ms = slot->recv_mono_ms;
-            recent[*recent_pos].valid = true;
-            recent[*recent_pos].matched = false;
-            *recent_pos = (*recent_pos + 1) % SIG_ZLOG_RECENT_CAP;
-        }
-    }
+    if (pair && pair->matched) sig_commit_pair(c->cap, src->log_id, slot->recv_mono_ms, *pair);
     /* Preserve ZLOG/secure correlation even when plaintext AUX arrived first.
      * Suppress duplicate records before feeding the segment assembler. */
     if (c->cap->diag_enabled && c->aux_ctx &&
@@ -5918,10 +5974,6 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
         sig_diag_aux_id_valid(c->aux_ctx, src->log_id) &&
         sig_cross_seen(c, slot, raw))
         return true;
-#else
-    (void)recent;
-    (void)recent_pos;
-    (void)raw_decl_len;
 #endif
 
     c->raw_bytes += rlen;
@@ -5969,8 +6021,10 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
         fprintf(record, ",\"source\":\"diag_dci\"");
     else if (slot->kind == SIG_SLOT_AUX_RECORD)
         fprintf(record, ",\"source\":\"diag_aux\"");
-    if (has_matched_diag)
-        fprintf(record, ",\"diag_seq\":%u,\"diag_matched\":true", matched_diag_seq);
+    if (pair && pair->matched) {
+        fprintf(record, ",\"diag_seq\":%u,\"diag_matched\":true", pair->seq);
+        if (pair->ambiguous) fputs(",\"diag_ambiguous\":true", record);
+    }
     if (p.truncated)
         fprintf(record, ",\"truncated\":true,\"declared_payload_len\":%zu", p.declared_payload_len);
     if (p.incomplete_segments)
@@ -5995,19 +6049,16 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
 
 static void *sig_consumer_thread(void *arg) {
     SigConsumerCtx *c = (SigConsumerCtx *)arg;
-    enum { BATCH_CAP = 64 };
-    SigRawSlot *batch = calloc(BATCH_CAP, sizeof(*batch));
+    SigRawSlot *batch = calloc(SIG_CONSUMER_BATCH, sizeof(*batch));
     SigAssembler *nr_asm = calloc(1, sizeof(SigAssembler));
     SigAssembler *lte_asm = calloc(1, sizeof(SigAssembler));
-    SigZlogRecent *recent = calloc(SIG_ZLOG_RECENT_CAP, sizeof(SigZlogRecent));
 #ifdef SIG_ENABLE_DIAG_AUX
-    SigDiagObservation *pend = calloc(SIG_DIAG_PEND_CAP + SIG_DIAG_BATCH_CAP, sizeof(*pend));
+    SigMatcher *matcher = c->cap->diag_enabled ? calloc(1, sizeof(*matcher)) : NULL;
     c->cross = c->cap->diag_enabled ? calloc(1, sizeof(*c->cross)) : NULL;
-    size_t pend_cnt = 0;
 #endif
-    if (!batch || !nr_asm || !lte_asm || !recent
+    if (!batch || !nr_asm || !lte_asm
 #ifdef SIG_ENABLE_DIAG_AUX
-        || !pend || (c->cap->diag_enabled && !c->cross)
+        || (c->cap->diag_enabled && (!matcher || !c->cross))
 #endif
     ) {
         c->reason = "record_format_failed";
@@ -6019,7 +6070,6 @@ static void *sig_consumer_thread(void *arg) {
         goto cleanup;
     }
 
-    size_t recent_pos = 0;
     uint64_t last_status = monotonic_ms();
     const char *stop_reason = "completed";
 
@@ -6049,7 +6099,7 @@ static void *sig_consumer_thread(void *arg) {
             }
         }
         c->cap->ring_dropped = c->ring->dropped;
-        while (nbatch < BATCH_CAP && c->ring->count > 0) {
+        while (nbatch < SIG_CONSUMER_BATCH && c->ring->count > 0) {
             batch[nbatch++] = c->ring->slots[c->ring->head];
             c->ring->slots[c->ring->head].heap_data = NULL;
             c->ring->head = (c->ring->head + 1) % SIG_RAW_RING_CAP;
@@ -6058,14 +6108,18 @@ static void *sig_consumer_thread(void *arg) {
         done_flag = (c->ring->producer_done && c->ring->count == 0);
         pthread_mutex_unlock(&c->ring->lock);
 
+        const SigPair *pairs = NULL;
+#ifdef SIG_ENABLE_DIAG_AUX
+        if (matcher && c->aux_ctx) {
+            sig_align_batch(matcher, c, batch, nbatch);
+            pairs = matcher->pairs;
+        }
+#endif
         /* The entire dequeued batch belongs to us, even on an early limit. */
         bool keep_going = true;
         for (size_t i = 0; i < nbatch; i++) {
             if (keep_going) {
-                keep_going = sig_emit_consumer_slot(c, nr_asm, lte_asm, recent, &recent_pos,
-#ifdef SIG_ENABLE_DIAG_AUX
-                                                    pend, &pend_cnt,
-#endif
+                keep_going = sig_emit_consumer_slot(c, nr_asm, lte_asm, pairs ? &pairs[i] : NULL,
                                                     &batch[i], &stop_reason);
             }
             free(batch[i].heap_data);
@@ -6073,9 +6127,14 @@ static void *sig_consumer_thread(void *arg) {
         }
 
 #ifdef SIG_ENABLE_DIAG_AUX
-        if (strcmp(stop_reason, "completed") == 0 && c->cap->diag_enabled) {
-            sig_correlate_diag_pending(c, pend, &pend_cnt, recent, SIG_ZLOG_RECENT_CAP,
-                                       done_flag, &stop_reason);
+        if (keep_going && pairs) {
+            sig_expire_pending(matcher, c, done_flag, &stop_reason);
+            /* If the pending queue was full, drain any remaining callbacks
+             * after producer shutdown rather than losing the final batch. */
+            if (done_flag && c->cap->diag_pending && !strcmp(stop_reason, "completed")) {
+                sig_align_batch(matcher, c, batch, 0);
+                sig_expire_pending(matcher, c, true, &stop_reason);
+            }
         }
 #endif
 
@@ -6111,10 +6170,9 @@ cleanup:
     free(batch);
     free(nr_asm);
     free(lte_asm);
-    free(recent);
 #ifdef SIG_ENABLE_DIAG_AUX
     free(c->cross);
-    free(pend);
+    free(matcher);
 #endif
     return NULL;
 }
@@ -6162,6 +6220,48 @@ static bool sig_prewarm(SigPrewarm *w, SigCapture *cap, int fd, uint64_t now) {
     return now < w->until;
 }
 
+typedef struct { uint16_t id; uint8_t type; } SigQuery;
+typedef struct {
+    SigQuery global, dedicated[3];
+    size_t count, next;
+    uint64_t last_ms, interval_ms;
+} SigPollPlan;
+
+static SigPollPlan sig_poll_plan(bool nr, bool lte_zlog, bool nas, bool rrc) {
+    SigPollPlan p = { .global = { nas ? (nr ? 0xB80B : 0xB0ED) : (nr ? 0xB821 : 0xB0C0), 0 } };
+    if (nas && nr) {
+        p.dedicated[p.count++] = (SigQuery){0xB800, 1};
+        p.dedicated[p.count++] = (SigQuery){0xB800, 2};
+    }
+    if (nas && lte_zlog) p.dedicated[p.count++] = (SigQuery){0xB0E2, 5};
+    if (p.count) {
+        p.interval_ms = (rrc ? 25u : 10u) / p.count;
+        if (p.interval_ms < 5) p.interval_ms = 5;
+    }
+    return p;
+}
+
+/* Always revisit the latest slot before another dedicated query or idle wait.
+ * Up to three dedicated slots during priming, two for an AMBR wake. */
+static size_t sig_poll_queries(SigPollPlan *p, SigQuery out[7], uint64_t now,
+                               bool prime, bool ambr) {
+    size_t first = 0, n = 0, used = 0;
+    if (prime) n = p->count;
+    else if (ambr && p->count >= 2) n = 2;
+    else if (p->count && now - p->last_ms >= p->interval_ms) {
+        first = p->next;
+        p->next = (p->next + 1) % p->count;
+        n = 1;
+    }
+    if (n && !prime) p->last_ms = now;
+    out[used++] = p->global;
+    for (size_t i = 0; i < n; i++) {
+        out[used++] = p->dedicated[first + i];
+        out[used++] = p->global;
+    }
+    return used;
+}
+
 static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_json,
                                      int duration_sec, int max_records,
                                      const char *capture_id, const char *explicit_mode) {
@@ -6185,6 +6285,10 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         want_rrc = false;
     } else if (strcmp(mode, "rrc") == 0) {
         want_nas = false;
+    } else if (!strcmp(mode, "nr_nas")) {
+        want_lte = want_rrc = false;
+    } else if (!strcmp(mode, "nr_rrc")) {
+        want_lte = want_nas = false;
     } else if (strcmp(mode, "nr") == 0) {
         want_lte = false;
     } else if (strcmp(mode, "lte") == 0) {
@@ -6279,14 +6383,9 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     /* Distinct (log_id, log_type) queries: ZTE log_type=0 reads the single global
      * latest slot regardless of log_id; when 4G LTE runs on plaintext DCI we strip
      * LTE IDs from QMI zlog so the 5G global slot is never overwritten by 4G. */
-    static const struct { uint16_t id; uint8_t type; } poll_queries[] = {
-        { 0xB80B, 0 },
-        { 0xB800, 1 },
-        { 0xB800, 2 },
-        { 0xB0E2, 5 },
-        { 0xB821, 0 }
-    };
-    const size_t nqueries = sizeof(poll_queries) / sizeof(poll_queries[0]);
+    SigPollPlan plan = sig_poll_plan(want_nr, want_lte && !cap.dci_enabled, want_nas, want_rrc);
+    SigQuery poll_queries[7];
+    const size_t nqueries = sig_poll_queries(&plan, poll_queries, 0, true, false);
 
     uint16_t arm_ids[16];
     size_t arm_count = 0;
@@ -6353,7 +6452,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     const char *setup_error = NULL;
     /* Prime distinct query slots before opening output so stale pre-Start blobs are ignored. */
     for (size_t i = 0; i < nqueries && arm_count > 0; i++) {
-        if (cap.dci_enabled && poll_queries[i].id == 0xB0E2) continue;
         uint8_t resp[0x40c];
         int n = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
         if (n == -2) continue; /* Oversized stale cache record, await the next poll. */
@@ -6400,7 +6498,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
     unsigned long long raw_bytes = 0;
     const char *reason = "completed";
     uint64_t started_mono = monotonic_ms();
-    uint64_t last_rearm = started_mono, last_ded_poll = 0, last_fresh_mono = 0;
+    uint64_t last_rearm = started_mono, last_fresh_mono = 0;
     uint64_t last_nr_global_zlog_mono = started_mono;
     (void)last_nr_global_zlog_mono;
     /* Best-effort telemetry. No extra allocations on the polling path. */
@@ -6487,18 +6585,6 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     }
 
-    struct { uint16_t id; uint8_t type; } ded_slots[3];
-    size_t nded = 0, ded_idx = 0;
-    if (want_nas) {
-        if (want_nr) {
-            ded_slots[nded].id = 0xB800; ded_slots[nded].type = 1; nded++;
-            ded_slots[nded].id = 0xB800; ded_slots[nded].type = 2; nded++;
-        }
-        if (want_lte && !cap.dci_enabled) {
-            ded_slots[nded].id = 0xB0E2; ded_slots[nded].type = 5; nded++;
-        }
-    }
-
     bool next_woken_ambr = false;
 #ifdef SIG_ENABLE_DIAG_AUX
     SigSentinel sentinel = {0};
@@ -6529,28 +6615,10 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         bool had_err = false;
         struct timespec loop_t0;
         clock_gettime(CLOCK_MONOTONIC, &loop_t0);
-        struct { uint16_t id; uint8_t type; } loop_queries[4];
-        size_t nloop = 0;
-        loop_queries[nloop].id = want_nas ? (want_nr ? 0xB80B : 0xB0ED) : (want_nr ? 0xB821 : 0xB0C0);
-        loop_queries[nloop].type = 0;
-        nloop++;
+        SigQuery loop_queries[7];
         if (cap.diag_enabled && (warming || !cap.idle_us || sig_in_burst(now_mono, started_mono, last_fresh_mono)))
             sig_wake_before_burst_poll(&wake, &next_woken_ambr);
-        if (next_woken_ambr && want_nr && want_nas) {
-            loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 1; nloop++;
-            loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 2; nloop++;
-            last_ded_poll = now_mono;
-        } else if (nded > 0) {
-            uint64_t slot_interval = (want_rrc ? 25ULL : 10ULL) / (uint64_t)nded;
-            if (slot_interval < 5ULL) slot_interval = 5ULL;
-            if (now_mono - last_ded_poll >= slot_interval) {
-                loop_queries[nloop].id = ded_slots[ded_idx].id;
-                loop_queries[nloop].type = ded_slots[ded_idx].type;
-                nloop++;
-                ded_idx = (ded_idx + 1) % nded;
-                last_ded_poll = now_mono;
-            }
-        }
+        size_t nloop = sig_poll_queries(&plan, loop_queries, now_mono, false, next_woken_ambr);
         next_woken_ambr = false;
 
         for (size_t i = 0; i < nloop && !g_stop && !atomic_load(&ring.consumer_failed); i++) {

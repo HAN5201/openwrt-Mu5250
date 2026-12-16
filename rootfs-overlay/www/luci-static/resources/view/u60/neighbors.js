@@ -95,6 +95,7 @@ function sigMetricText(st) {
 	}
 	lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
 	if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
+	if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
 	if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
 		st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
 	lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
@@ -124,9 +125,11 @@ function sigProfileStatus(st) {
 function sigModeLabel(mode) {
 	return ({
 		all: '全量 RRC + NAS',
-		nas: '仅明文 NAS（防覆写）',
+		nas: '4G + 5G · 独立 NAS',
 		rrc: '仅 RRC 空口',
 		nr: '仅 5G NR',
+		nr_nas: '5G NR · 独立 NAS',
+		nr_rrc: '5G NR · 仅 RRC',
 		lte: '仅 4G LTE'
 	})[mode] || '全量 RRC + NAS';
 }
@@ -137,6 +140,8 @@ function sigModeHint(mode) {
 		nas: '仅抓取独立 NAS 钩子（5G B80A/B80B/B800 独占 ZLOG 防被 NR RRC 覆写 + 4G DCI NAS）；注：仅随 NR rrcSetupComplete/ULInformationTransfer 携带且未单触 NAS 钩子的消息需用全量模式。',
 		rrc: '仅抓取 4G/5G RRC 空口信令（5G ZLOG B821 + 4G DCI B0C0），减少非空口轮询占用。',
 		nr: '仅抓取 5G NR 制式信令（NR RRC + 5GMM/5GSM），屏蔽 4G LTE 噪声。',
+		nr_nas: '只订阅 5GMM / 5GSM 独立日志，不订阅 B821 或 LTE。仅由 RRC 携带的 NAS 可能缺失。',
+		nr_rrc: '只订阅 NR RRC（B821），不轮询 NAS 专槽。解码器仍会尝试展开 RRC 内嵌的 NAS。',
 		lte: '仅抓取 4G LTE 制式信令（纯 DCI 明文队列，无 1016 B 上限且零 QMI 轮询开销）。'
 	})[mode] || '全量采集 4G/5G RRC 与 NAS。';
 }
@@ -1378,9 +1383,11 @@ return view.extend({
 					E('div', { 'class': 'u60-ns-ctrl-grp' }, [
 						makeFieldSelect('u60-sig-mode', '采集模式', [
 							[ 'all', '全量 RRC + NAS', true ],
-							[ 'nas', '仅明文 NAS（防覆写）' ],
+							[ 'nas', '4G + 5G · 独立 NAS' ],
 							[ 'rrc', '仅 RRC 空口' ],
 							[ 'nr', '仅 5G NR' ],
+							[ 'nr_nas', '5G NR · 独立 NAS' ],
+							[ 'nr_rrc', '5G NR · 仅 RRC' ],
 							[ 'lte', '仅 4G LTE' ]
 						], function() {
 							var el = document.getElementById('u60-sig-mode-hint');

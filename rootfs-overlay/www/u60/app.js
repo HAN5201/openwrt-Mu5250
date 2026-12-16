@@ -1393,6 +1393,7 @@
     }
     lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
     if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
+    if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
     if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
       st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
     lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
@@ -1422,9 +1423,11 @@
   function sigModeLabel(mode) {
     return ({
       all: '全量 RRC + NAS',
-      nas: '仅明文 NAS',
+      nas: '4G + 5G · 独立 NAS',
       rrc: '仅 RRC 空口',
       nr: '仅 5G NR',
+      nr_nas: '5G NR · 独立 NAS',
+      nr_rrc: '5G NR · 仅 RRC',
       lte: '仅 4G LTE'
     })[mode] || '全量 RRC + NAS';
   }
@@ -1435,6 +1438,8 @@
       nas: '仅抓取独立 NAS 钩子（5G B80A/B80B/B800 独占 ZLOG 防 RRC 覆写 + 4G DCI NAS）；仅随 NR rrcSetupComplete/ULInformationTransfer 携带的 NAS 需用全量模式',
       rrc: '仅捕获 4G/5G RRC 空口信令（5G ZLOG B821 + 4G DCI B0C0），减少非空口轮询开销',
       nr: '仅捕获 5G NR（NR RRC + 5GMM/5GSM），排除 4G 干扰',
+      nr_nas: '只订阅 5GMM / 5GSM 独立日志，不订阅 B821 或 LTE。仅由 RRC 携带的 NAS 可能缺失。',
+      nr_rrc: '只订阅 NR RRC（B821），不轮询 NAS 专槽。解码器仍会尝试展开 RRC 内嵌的 NAS。',
       lte: '仅捕获 4G LTE（纯 DCI 明文队列，无 1016 B 截断且零 QMI 轮询开销）'
     })[mode] || '全量抓取 4G/5G RRC 与 NAS';
   }
@@ -2040,9 +2045,11 @@
           <div style="margin-bottom:8px;">
             <select id="sig-mode-sel" class="ios-select" style="width:100%;padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="all" ${sigMode === 'all' ? 'selected' : ''}>模式：全量 RRC + NAS</option>
-              <option value="nas" ${sigMode === 'nas' ? 'selected' : ''}>模式：仅明文 NAS（防 RRC 覆写）</option>
+              <option value="nas" ${sigMode === 'nas' ? 'selected' : ''}>模式：4G + 5G · 独立 NAS</option>
               <option value="rrc" ${sigMode === 'rrc' ? 'selected' : ''}>模式：仅 RRC 空口</option>
               <option value="nr" ${sigMode === 'nr' ? 'selected' : ''}>模式：仅 5G NR</option>
+              <option value="nr_nas" ${sigMode === 'nr_nas' ? 'selected' : ''}>模式：5G NR · 独立 NAS</option>
+              <option value="nr_rrc" ${sigMode === 'nr_rrc' ? 'selected' : ''}>模式：5G NR · 仅 RRC</option>
               <option value="lte" ${sigMode === 'lte' ? 'selected' : ''}>模式：仅 4G LTE</option>
             </select>
             <div id="sig-mode-hint" class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.45;">${esc(sigModeHint(sigMode))}</div>
