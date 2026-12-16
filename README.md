@@ -29,8 +29,9 @@
 1. **零刷写分区、双系统随时无损切换（Single-Userspace Takeover）**
    - 不改动 `boot` / `modem` / `rootfs` 等任何只读闪存分区，保留原厂 `Linux 5.15-perf` 签名内核与底层硬件初始化，在 `S98postboot` 阶段通过挂载命名空间隔离与 `PR_SET_CHILD_SUBREAPER` 补丁版 `procd` 完整接管用户态。
    - 内置 **90 秒启动健康看门狗**（自动校验网桥、`SSH :22` 与 `Web :80`）、**首次 `once` 安全试运行自动转常驻**、**Reset 复位孔强制回原厂**，以及**机身小屏电源菜单双向一键切换原厂系统 / OpenWrt**。
-2. **满血高通 SDX75 5G-A 数据面与射频工具链**
+2. **满血高通 SDX75 5G-A 数据面、IPAv5.5 + WDI3 硬件转发加速与射频工具链**
    - 基于 `libqmi-glib` + `libqrtr-glib` 的常驻 IPv4/IPv6 双栈拨号守护进程（`src/u60-qmi-wwan.c`），完整保留硬件 `QMAPv5` 上下行校验与聚合卸载。
+   - **原生对接高通 `IPAv5.5` + `WCN7851 WDI3`（`0x46d`）硬件级数据面卸载与 OpenClash 透明分流共存**（`rootfs-overlay/etc/init.d/u60-ipacm`、`rootfs-overlay/usr/sbin/u60-ipa-accel`、`src/u60-ipacm-shim.c`）：国内直连 IPv4 NAT 与 IPv6 `/64` 流量（含 `oc-cn-domain.mrs` Real-IP 解析与 `@china_ip_route` / `@china_ip6_route` 分流）直接由 IPAv5.5 协处理器与 Wi-Fi 7 硬件环形队列零拷贝直通转发，海外代理流量自动经 `nftables` `raw notrack` 隔离与 `TPROXY` 分流至 Mihomo，互不抢占，并支持网页端免重启热切换硬件加速 / 纯软件转发与硬件直通流量实时汇总。
    - 支持 **5G/4G 制式切换、周边运营商搜网手动锁定与失败自动回滚、会话级自定义 APN（不覆写基带 IMS/SOS 专用 Profile）与单双栈承载控制**（`src/u60-nas-ctl.c`、`src/u60-qmi-wwan.c`）。
    - 基于 `libdiag` 内存回调流的**零磁盘写入实时 4G/5G 邻区监测**、**NR/LTE 实时 RRC/NAS 信令采集与 ASN.1 解码时序分析**、物理小区锁定（`PCI + ARFCN`）、载波聚合明细及 `5QI / Session-AMBR` 签约速率读取（`src/u60-qmi-diag.c`、`rootfs-overlay/usr/libexec/u60-signaling-decode.py`）。
    - **内置外插实体 eUICC (eSIM) 写卡管理**：通过 `AF_QIPCRTR` UIM 逻辑通道直连外插卡槽 `Slot 1`（`src/u60-lpac-qmi-qrtr.c` + `src/u60-lpac-http-openssl.c`），开箱即用支持 Profile 列表、下载安装、启用/停用/删除、备注修改、通知同步、四套 SM-DP+ 根证书链校验（GSMA / 中国泰尔·移动·联通 / Entrust / 系统公共 CA）、EID 厂商与卡片内置 CI 公钥识别，以及浏览器本地离线二维码图片解析（`jsQR`）。
@@ -54,7 +55,7 @@
 | 目录 / 文件 | 说明 |
 | :--- | :--- |
 | `boot-takeover/` | 原厂 `/etc/rc.common` 早期分流钩子、启动判定、90 秒看门狗拉起脚本、双系统切换工具 `u60-bootctl` 及一键安装模板 `u60-install.sh.in` |
-| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-sim.c`、`u60-lpac-qmi-qrtr.c`、`u60-lpac-http-openssl.c`、`u60-nsmount.c` |
+| `src/` | 核心 C 守护进程源码：`u60-ipa-ctl.c`、`u60-ipacm-shim.c`、`u60-qmi-wwan.c`、`u60-nas-ctl.c`、`u60-qmi-diag.c`、`u60-voiced.c`、`u60-sim.c`、`u60-smtp-send.c`、`u60-lpac-qmi-qrtr.c`、`u60-lpac-http-openssl.c`、`u60-nsmount.c` |
 | `native-screen/` | `320 × 480` 原生 60 FPS 触控屏 UI（`u60-screen-ui`）、开机画面（`u60-bootsplash`）及原厂小屏切回按钮注入库（`stock_hook.c`）源码 |
 | `patches/` | OpenWrt `procd` 子进程收养补丁及 `lpac` / `libqmi` eUICC 补丁与 SGP.22 根证书组 |
 | `configs/` | OpenWrt `25.12` (`armsr/armv8` `aarch64_generic` musl) 构建配置文件 |

@@ -1261,7 +1261,7 @@
           <div class="mini-stat">
             <div class="mini-lbl">OpenClash</div>
             <div class="mini-val" style="font-size:14px;color:${prx.running ? '#34d399' : '#94a3b8'};" id="hm-oc-val">${prx.running ? '运行中' : '未运行'}</div>
-            <div class="muted" id="hm-oc-sub">${esc((prx.mode || 'rule').toUpperCase())} 模式</div>
+            <div class="muted" id="hm-oc-sub">${esc(fmtHomeOcSub(prx, state && state.system && state.system.ipa_accel))}</div>
           </div>
           <div class="mini-stat">
             <div class="mini-lbl">功耗 / 温度</div>
@@ -1346,7 +1346,7 @@
       ocValEl.textContent = prx.running ? '运行中' : '未运行';
       ocValEl.style.color = prx.running ? '#34d399' : '#94a3b8';
     }
-    setTxt('hm-oc-sub', ((prx.mode || 'rule').toUpperCase()) + ' 模式');
+    setTxt('hm-oc-sub', fmtHomeOcSub(prx, state && state.system && state.system.ipa_accel));
     setTxt('hm-pwr-val', fmtPowerW(p.power_w));
     setTxt('hm-pwr-mdm', '基带 ' + (p.temp_mdm_c ?? '--') + '°C');
     setTxt('hm-pwr-bat', '电池 ' + (p.temp_bat_c ?? '--') + '°C');
@@ -4394,8 +4394,20 @@
     return `${pct} · 电池供电 · ${vStr} · ${pwStr}`;
   }
 
+  function fmtHomeOcSub(prx, ipa) {
+    const mode = String((prx && prx.mode) || 'rule').toLowerCase();
+    const ipaOn = !!(ipa && ipa.active);
+    if (prx && prx.running) {
+      if (ipaOn && mode !== 'global') return `${mode.toUpperCase()} · IPA 硬件加速`;
+      return `${mode.toUpperCase()} 模式`;
+    }
+    return ipaOn ? 'IPA 硬件加速已启用' : `${mode.toUpperCase()} 模式`;
+  }
+
   function renderSys() {
     const sys = (state && state.system) || {};
+    const ipa = sys.ipa_accel || { supported: false, enabled: true, active: false, hw_rx_bytes: 0, hw_tx_bytes: 0 };
+    const prx = (state && state.proxy) || {};
     const p = (state && state.power) || {};
     const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
     const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
@@ -4502,6 +4514,29 @@
           <label class="ios-switch"><input type="checkbox" id="sc-dt" ${scr.dt2w ? 'checked' : ''}><span class="ios-slider"></span></label>
         </div>
         <button class="btn-primary full" id="sc-save-btn">保存屏幕设置</button>
+      </section>
+
+      <section class="card">
+        <div class="row-between" style="margin-bottom:8px;">
+          <h3 class="sec-title" style="margin:0;">Qualcomm IPA 硬件转发加速</h3>
+          <span class="badge ${!ipa.supported ? 'b-gray' : (ipa.active ? 'b-green' : (ipa.enabled ? 'b-amber' : 'b-gray'))}" id="ipa-acc-badge">${!ipa.supported ? '当前内核不支持' : (ipa.active ? 'IPAv5.5 + WDI3 运行中' : (ipa.enabled ? '待就绪' : '软件转发'))}</span>
+        </div>
+        <div class="seg-bar" style="margin-bottom:8px;">
+          <button class="seg-btn ${ipa.enabled !== false ? 'active' : ''} ipa-acc-btn" data-ipa="1" ${!ipa.supported ? 'disabled' : ''}>IPA 硬件加速</button>
+          <button class="seg-btn ${ipa.enabled === false ? 'active' : ''} ipa-acc-btn" data-ipa="0" ${!ipa.supported ? 'disabled' : ''}>纯软件转发</button>
+        </div>
+        <div class="muted" style="line-height:1.65;" id="ipa-acc-desc">
+          ${!ipa.supported
+            ? '当前运行内核未暴露 /dev/ipa 接口，系统自动运行于标准 Linux 软件转发模式。'
+            : (ipa.active
+                ? `国内直连 IPv4/IPv6 流量由 SDX75 IPAv5.5 与 WCN7851 WDI3 (${esc(ipa.wdi3_config || '0x46d')}) 硬件直通卸载，海外流量继续经 OpenClash TPROXY (${esc((prx.mode || 'rule').toUpperCase())}) 透明分流。`
+                : '已切换至 Linux 内核软件网桥转发模式 (gIPAConfig=0)。')}
+        </div>
+        ${ipa.supported ? `
+        <div class="row-between" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(148,163,184,0.12);font-size:12.5px;">
+          <span class="muted">硬件卸载流量 (↓ / ↑)</span>
+          <b id="ipa-hw-bytes">↓ ${fmtBytes(ipa.hw_rx_bytes || 0)} · ↑ ${fmtBytes(ipa.hw_tx_bytes || 0)}</b>
+        </div>` : ''}
       </section>
 
       <section class="card">
@@ -4725,6 +4760,33 @@
         saveBtn.disabled = false;
       }
     };
+    document.querySelectorAll('.ipa-acc-btn').forEach(btn => {
+      btn.onclick = async () => {
+        const want = btn.dataset.ipa === '1';
+        const curIpa = ((state && state.system && state.system.ipa_accel) || {});
+        if (!curIpa.supported) return;
+        document.querySelectorAll('.ipa-acc-btn').forEach(b => { b.disabled = true; });
+        toast(want ? '正在启用 IPAv5.5 + WDI3 硬件加速并重载无线管道...' : '正在切换至软件转发模式...');
+        try {
+          const r = await api('ipa_accel_set', { enabled: want });
+          if (r && r.ok !== false) {
+            if (state) {
+              if (!state.system) state.system = {};
+              state.system.ipa_accel = r;
+            }
+            toast(want ? '已启用 Qualcomm IPAv5.5 硬件转发加速' : '已切换至纯软件网桥转发');
+            renderSys();
+            setTimeout(() => pollStatus(false), 1800);
+          } else {
+            toast((r && r.error) || '切换 IPA 硬件加速失败', true);
+            document.querySelectorAll('.ipa-acc-btn').forEach(b => { b.disabled = false; });
+          }
+        } catch (e) {
+          if (!e || e.message !== 'AUTH') toast('切换 IPA 硬件加速失败', true);
+          document.querySelectorAll('.ipa-acc-btn').forEach(b => { b.disabled = false; });
+        }
+      };
+    });
     document.getElementById('sys-at-btn').onclick = async () => {
       const cmd = document.getElementById('sys-at-in').value.trim();
       const pre = document.getElementById('sys-at-out');

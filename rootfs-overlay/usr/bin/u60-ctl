@@ -2358,6 +2358,12 @@ if (cmd == 'signaling') {
 	if (fs.access('/etc/openclash/custom/openclash_custom_firewall_rules.sh'))
 		system('/etc/openclash/custom/openclash_custom_firewall_rules.sh --no-sync >/dev/null 2>&1');
 	print(sprintf('%J\n', { ok: true, mode }));
+} else if (cmd == 'ipa-accel') {
+	let sub = lc(ARGV[1] || 'status');
+	if (!(sub in ['status', 'enable', 'disable', '1', '0', 'on', 'off', 'true', 'false']))
+		sub = 'status';
+	let out = trim(sh(`/usr/sbin/u60-ipa-accel ${sub}`));
+	print((out && length(out) > 2) ? out + '\n' : '{"ok":false,"error":"u60-ipa-accel unavailable"}\n');
 } else if (cmd == 'oc-select') {
 	let grp = ARGV[1] || '';
 	let node = ARGV[2] || '';
