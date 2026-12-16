@@ -160,6 +160,7 @@ REQUIRED_BINS = {
     "usr/libexec/u60-qmi-diag": BIN_DIR / "u60-qmi-diag",
     "usr/libexec/u60-voiced": BIN_DIR / "u60-voiced",
     "usr/libexec/u60-lpac": BIN_DIR / "u60-lpac",
+    "usr/libexec/u60-smtp-send": BIN_DIR / "u60-smtp-send",
     "usr/libexec/luci-speedtest/better-speedtest": BIN_DIR / "better-speedtest",
     "usr/bin/unshare": BIN_DIR / "unshare",
 }

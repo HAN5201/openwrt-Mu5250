@@ -233,6 +233,7 @@ fi
 "$CC" "${COMMON_CFLAGS[@]}" "${QMI_CFLAGS[@]}" "$REPO_ROOT/src/u60-qmi-wwan.c" -Wl,--gc-sections "${QMI_LIBS[@]}" -o "$OUT_BIN_DIR/u60-qmi-wwan"
 "$CC" "${COMMON_CFLAGS[@]}" "${QMI_CFLAGS[@]}" "$REPO_ROOT/src/u60-nas-ctl.c"  -Wl,--gc-sections "${QMI_LIBS[@]}" -o "$OUT_BIN_DIR/u60-nas-ctl"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-sim.c"                         -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-sim"
+"$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-smtp-send.c"                   -Wl,--gc-sections -ldl -o "$OUT_BIN_DIR/u60-smtp-send"
 
 # Build built-in eUICC LPA (u60-lpac = lpac 2.3.0 + AF_QIPCRTR UIM APDU + OpenSSL 3 HTTPS)
 LPAC_VER="2.3.0"

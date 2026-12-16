@@ -4006,6 +4006,7 @@
         if (!smsPushTab) {
           if (bcfg.wecom_enabled && bcfg.wecom_webhook) smsPushTab = 'wecom';
           else if (bcfg.tg_enabled && bcfg.tg_bot_token) smsPushTab = 'tg';
+          else if (bcfg.email_enabled && bcfg.email_to) smsPushTab = 'email';
           else if (bcfg.webhook_enabled && bcfg.webhook_url) smsPushTab = 'webhook';
           else if (bcfg.device_key) smsPushTab = 'bark';
           else smsPushTab = 'wecom';
@@ -4041,12 +4042,12 @@
                 <div class="row-between" style="margin-bottom:10px;">
                   <div>
                     <b style="font-size:14px;">多通道消息推送</b>
-                    <div class="muted" style="font-size:11.5px;">支持企业微信、TG、自定义 curl 链接与 Bark</div>
+                    <div class="muted" style="font-size:11.5px;">支持企业微信、TG、SMTP 邮件、Webhook 与 Bark</div>
                   </div>
                   <label class="ios-switch"><input type="checkbox" id="mp-en" ${bcfg.enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
                 </div>
                 <div class="seg-bar" style="margin-bottom:10px;">
-                  ${[['wecom','企业微信'],['tg','TG'],['webhook','curl/Webhook'],['bark','Bark']].map(([k, l]) =>
+                  ${[['wecom','企微'],['tg','TG'],['email','邮件'],['webhook','Webhook'],['bark','Bark']].map(([k, l]) =>
                     `<button class="seg-btn ${smsPushTab === k ? 'active' : ''} mp-tab-btn" data-ptab="${k}">${l}</button>`
                   ).join('')}
                 </div>
@@ -4067,6 +4068,25 @@
                   <input id="mp-tg-token" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.tg_bot_token || '')}" placeholder="Bot Token (如 123456:ABC...)">
                   <input id="mp-tg-chatid" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.tg_chat_id || '')}" placeholder="Chat ID (个人或群组 -100...)">
                   <input id="mp-tg-api" class="ios-input" style="font-family:monospace;font-size:12.5px;" value="${esc(bcfg.tg_api_base || 'https://api.telegram.org')}" placeholder="API 地址 (默认 https://api.telegram.org)">
+                </div>
+
+                <div style="display:${smsPushTab === 'email' ? 'block' : 'none'};margin-bottom:10px;">
+                  <div class="row-between" style="margin-bottom:6px;font-size:13px;">
+                    <span>启用 SMTP 邮件推送</span>
+                    <label class="ios-switch"><input type="checkbox" id="mp-email-en" ${bcfg.email_enabled ? 'checked' : ''}><span class="ios-slider"></span></label>
+                  </div>
+                  <input id="mp-email-user" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.email_user || '')}" placeholder="发件邮箱账号 (如 xxx@qq.com / @163.com)">
+                  <input id="mp-email-pass" type="password" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.email_pass || '')}" placeholder="SMTP 授权码 / 密码">
+                  <input id="mp-email-to" class="ios-input" style="font-family:monospace;font-size:12.5px;margin-bottom:6px;" value="${esc(bcfg.email_to || '')}" placeholder="收件人邮箱 (多个以逗号分隔)">
+                  <div style="display:flex;gap:6px;">
+                    <input id="mp-email-host" class="ios-input" style="font-family:monospace;font-size:12px;flex:1;" value="${esc(bcfg.email_smtp_host || '')}" placeholder="SMTP 服务器 (留空自动识别)">
+                    <input id="mp-email-port" type="number" class="ios-input" style="font-family:monospace;font-size:12px;width:72px;" value="${esc(String(bcfg.email_smtp_port || 465))}" placeholder="465">
+                    <select id="mp-email-sec" class="ios-select" style="width:104px;padding:7px 8px;font-size:12px;">
+                      <option value="ssl" ${(!bcfg.email_security || bcfg.email_security === 'ssl') ? 'selected' : ''}>SSL 465</option>
+                      <option value="starttls" ${bcfg.email_security === 'starttls' ? 'selected' : ''}>STARTTLS</option>
+                      <option value="none" ${bcfg.email_security === 'none' ? 'selected' : ''}>无加密</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div style="display:${smsPushTab === 'webhook' ? 'block' : 'none'};margin-bottom:10px;">
@@ -4169,6 +4189,13 @@
               tg_bot_token: tgTok,
               tg_chat_id: tgCid,
               tg_api_base: ((g('mp-tg-api') && g('mp-tg-api').value) || 'https://api.telegram.org').trim(),
+              email_enabled: !!(g('mp-email-en') && g('mp-email-en').checked),
+              email_user: ((g('mp-email-user') && g('mp-email-user').value) || '').trim(),
+              email_pass: ((g('mp-email-pass') && g('mp-email-pass').value) || '').trim(),
+              email_to: ((g('mp-email-to') && g('mp-email-to').value) || '').trim(),
+              email_smtp_host: ((g('mp-email-host') && g('mp-email-host').value) || '').trim(),
+              email_smtp_port: parseInt((g('mp-email-port') && g('mp-email-port').value) || '465', 10) || 465,
+              email_security: (g('mp-email-sec') && g('mp-email-sec').value) || 'ssl',
               webhook_enabled: !!(g('mp-wh-en') && g('mp-wh-en').checked),
               webhook_url: whUrl,
               webhook_method: (g('mp-wh-method') && g('mp-wh-method').value) || 'POST',
@@ -4181,6 +4208,17 @@
               auto_read_missed_call: !!(g('mp-read-mc') && g('mp-read-mc').checked)
             };
           };
+          const mpSecEl = document.getElementById('mp-email-sec');
+          if (mpSecEl) {
+            mpSecEl.onchange = () => {
+              const pEl = document.getElementById('mp-email-port');
+              if (pEl) {
+                if (mpSecEl.value === 'ssl' && (pEl.value === '587' || pEl.value === '25')) pEl.value = '465';
+                else if (mpSecEl.value === 'starttls' && (pEl.value === '465' || pEl.value === '25')) pEl.value = '587';
+                else if (mpSecEl.value === 'none' && (pEl.value === '465' || pEl.value === '587')) pEl.value = '25';
+              }
+            };
+          }
           document.querySelectorAll('.mp-tab-btn').forEach(tb => {
             tb.onclick = () => {
               if (!barkData) barkData = { ok: true, config: {} };

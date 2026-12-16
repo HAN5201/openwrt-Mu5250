@@ -1361,10 +1361,14 @@ let prev_sms_time = '';
 
 function push_cfg_channels(c) {
 	let chs = [];
-	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
+	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled && !c.email_enabled));
 	if (bark_en && length(trim('' + (c.device_key || ''))) > 0) push(chs, 'bark');
 	if (c.wecom_enabled && length(trim('' + (c.wecom_webhook || ''))) > 0) push(chs, 'wecom');
 	if (c.tg_enabled && length(trim('' + (c.tg_bot_token || ''))) > 0 && length(trim('' + (c.tg_chat_id || ''))) > 0) push(chs, 'tg');
+	if (c.email_enabled && length(trim('' + (c.email_smtp_host || ''))) > 0 && length(trim('' + (c.email_to || ''))) > 0 &&
+	    (length(trim('' + (c.email_user || ''))) > 0 || length(trim('' + (c.email_from || ''))) > 0) &&
+	    (c.email_security == 'none' || length(trim('' + (c.email_pass || ''))) > 0))
+		push(chs, 'email');
 	if (c.webhook_enabled && length(trim('' + (c.webhook_url || ''))) > 0) push(chs, 'webhook');
 	return chs;
 }
@@ -1379,6 +1383,7 @@ function format_push_channels(chs) {
 		if (chs[0] == 'bark') return 'Bark';
 		if (chs[0] == 'wecom') return '企业微信';
 		if (chs[0] == 'tg') return 'Telegram';
+		if (chs[0] == 'email') return '邮件';
 		if (chs[0] == 'webhook') return 'Webhook';
 	}
 	let sn = [];
@@ -1386,6 +1391,7 @@ function format_push_channels(chs) {
 		if (x == 'bark') push(sn, 'Bark');
 		else if (x == 'wecom') push(sn, '企微');
 		else if (x == 'tg') push(sn, 'TG');
+		else if (x == 'email') push(sn, '邮件');
 		else if (x == 'webhook') push(sn, 'Webhook');
 	}
 	return join('+', sn);
