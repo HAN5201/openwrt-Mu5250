@@ -69,7 +69,10 @@ fallback_to_stock() {
 			printf '  %s [wchan=%s] %s\n' "$_dpid" "${_dwch:-?}" "${_dcmd:-<kernel>}"
 		done
 		echo "--- rootfs & runtime dir permissions ---"
-		ls -ld /data "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$ROOTFS" "$ROOTFS/tmp" "$ROOTFS/tmp/run" "$ROOTFS/tmp/run/ubus" "$ROOTFS/var" 2>&1 || :
+		_rb_cpid="$(cat /tmp/.u60-custom-procd.pid 2>/dev/null || :)"
+		ls -ld /data "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$ROOTFS" \
+			"$ROOTFS/sbin" "$ROOTFS/bin" "$ROOTFS/lib" "$ROOTFS/usr" "$ROOTFS/usr/lib" "$ROOTFS/var" \
+			${_rb_cpid:+"/proc/$_rb_cpid/root/tmp" "/proc/$_rb_cpid/root/tmp/run" "/proc/$_rb_cpid/root/tmp/run/ubus"} 2>&1 || :
 		echo "--- kernel dmesg (procd / ubus / hotplug / u60 / avc) ---"
 		dmesg 2>/dev/null | grep -iE "procd|ubus|hotplug|u60|avc:" | tail -n 80 || :
 		echo "--- tail boot.log ---"
