@@ -53,4 +53,23 @@ assert.equal(source({source:'diag_dci'}),'DCI');
 assert.equal(quality({truncated:true,rrc_prefix_type:'ueCapabilityInformation'})[0],'仅前缀识别');
 const lte = [nas(1,'Attach request'),nas(2,'Attach accept','downlink'),nas(3,'Attach complete')].map(e=>({...e,rat:'LTE',channel:'EMM'}));
 assert.equal(buildFlow(lte).procedures[0].status,'complete');
+const {timeline,evidence} = require('../rootfs-overlay/www/u60/sig-flow.js');
+const precise = buildFlow([
+  {...a,recv_mono_us:1084321,clock_status:'estimated',modem_relative_us:3000,clock_epoch:0,clock_domain:'NR:zlog'},
+  {...b,recv_mono_us:1084011,clock_status:'estimated',modem_relative_us:2000,clock_epoch:1,clock_domain:'NR:zlog'},
+  {...c,recv_mono_us:1084100,qxdm_backstep:true,embedded_nas:[{...c.embedded_nas[0],
+    direct_seq:undefined,evidence:'embedded',observation_seq:9,observation_link:'candidate'}]},
+  {...header,recv_mono_us:1084900,candidate_parent_seq:4,candidate_name:'Registration request'}
+]);
+assert.deepEqual(precise.events.map(e=>e.seq),[2,4,4,1]);
+assert.equal(precise.events[1].ms,0.089);
+assert.match(precise.events[1].hint,/回退/);
+assert.equal(precise.events[2].observationSeq,9);
+assert.equal(precise.hiddenHeaders,1);
+assert.equal(precise.counts.candidates,1);
+assert.equal(precise.counts.embedded,1);
+assert.deepEqual(timeline(precise.events,'seq').map(e=>e.seq),[1,2,4,4]);
+assert.deepEqual(timeline(precise.events,'NR:zlog / 0').map(e=>e.seq),[1]);
+assert.equal(timeline(precise.events,'NR:zlog / 1')[0].ms,2);
+assert.match(evidence({...header,candidate_parent_seq:4,candidate_name:'Registration request'}),/非正文匹配/);
 console.log('Signal flow tests passed');

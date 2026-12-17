@@ -1688,7 +1688,7 @@
           ${window.U60SignalFlow ? `<div class="sig-meta-cell"><small>来源 / 证据</small><span>${esc(window.U60SignalFlow.evidence({...rec,...det}))}</span></div>` : ''}
           ${det.rrc_tx != null ? `<div class="sig-meta-cell"><small>RRC 事务 ID</small><span>${esc(String(det.rrc_tx))}</span></div>` : ''}
           ${(det.cause_code ?? rec.cause_code) != null ? `<div class="sig-meta-cell"><small>NAS 原因码</small><span>#${esc(String(det.cause_code ?? rec.cause_code))} ${esc(det.cause_text || rec.cause_text || '未知原因')}</span></div>` : ''}
-          ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调毫秒）</small><span>${esc(String(rec.recv_mono_ms))}</span></div>` : ''}
+          ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调）</small><span>${esc(rec.recv_mono_us != null ? rec.recv_mono_us + ' µs' : rec.recv_mono_ms + ' ms')}</span></div>` : ''}
           <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
           ${shtLabel ? `<div class="sig-meta-cell"><small>NAS 安全头 (SHT)</small><span>${esc(shtLabel)}</span></div>` : ''}

@@ -1367,6 +1367,7 @@ if (cmd == 'signaling') {
 				push(items, {
 					seq: int(r.seq, 10), ts_ms: r.ts_ms, qxdm_ts: r.qxdm_ts,
 					capture_id: r.capture_id, recv_mono_ms: r.recv_mono_ms,
+					recv_mono_us: r.recv_mono_us, ts_us: r.ts_us, qxdm_valid: r.qxdm_valid,
 					psi: r.psi, pti: r.pti, cause_code: r.cause_code, cause_text: r.cause_text,
 					dnn: r.dnn, five_qi: r.five_qi,
 					log_id: r.log_id, rat: r.rat, layer: r.layer,
@@ -1387,13 +1388,14 @@ if (cmd == 'signaling') {
 			let named = sig_worker_call(`NAMES ${limit}`);
 			if (named.ok && type(named.metadata) == 'object') {
 				for (let r in items) {
-					if (r.diag_observed) continue;
 					let key = '' + r.seq;
 					let meta = named.metadata[key];
 					if (!meta || (r.capture_id && meta.capture_id != r.capture_id)) continue;
 					if (named.names && named.names[key]) r.name = named.names[key];
 					if (named.directions && named.directions[key]) r.direction = named.directions[key];
 					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms',
+					                   'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_name', 'candidate_child_index', 'observation_link',
+					                   'clock_domain', 'clock_epoch', 'clock_status', 'clock_spread_us', 'modem_relative_us', 'modem_est_mono_us', 'qxdm_backstep',
 					                   'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label', 'paired_plain_nas',
 					                   'decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'embedded_nas', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name'])
 						if (meta[field] != null) r[field] = meta[field];

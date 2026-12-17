@@ -22,6 +22,9 @@ function quality(r) {
 }
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
+    r.candidate_parent_seq ? '同长候选：#' + r.candidate_parent_seq + ' 内嵌 ' + r.candidate_name + '（非正文匹配）' : '',
+    r.qxdm_backstep ? '基带时标回退' : r.clock_status === 'discontinuity' ? '新时钟段' : '',
+    r.clock_status === 'estimated' && num(r.modem_relative_us) != null ? '基带相对估计 ' + r.modem_relative_us / 1000 + ' ms' : '',
     r.paired_plain_nas ? '时序关联 · 非解密' : r.inferred_name ? '流程推测' : ''].filter(Boolean).join(' · ');
 }
 
@@ -111,7 +114,7 @@ function buildFlow(items, status = {}) {
   const cid = status.capture_id || (items.find(r => r.capture_id) || {}).capture_id;
   const rows = items.filter(r => (!cid || r.capture_id === cid) && Number.isInteger(r.seq) && r.seq > 0);
   const bySeq = new Map(rows.map(r => [r.seq,r]));
-  const stamp = r => num(r.recv_mono_ms);
+  const stamp = r => num(r.recv_mono_us) ?? (num(r.recv_mono_ms) == null ? null : r.recv_mono_ms * 1000);
   rows.sort((a,b) => (stamp(a) ?? Infinity) - (stamp(b) ?? Infinity) || a.seq-b.seq);
   const origin = rows.length ? stamp(rows[0]) : null;
   const events = [], merged = new Set();
@@ -129,12 +132,14 @@ function buildFlow(items, status = {}) {
     if (r.diag_observed || r.opaque) { hiddenHeaders++; continue; }
     if (merged.has(r.seq)) continue;
     if (r.decoded == null && !r.incomplete_segments && !r.truncated) pending++;
-    const ms = origin != null && stamp(r) != null ? stamp(r)-origin : null;
+    const ms = origin != null && stamp(r) != null ? (stamp(r)-origin)/1000 : null;
     const refs = [], hints = [];
     if (r.inferred_name) {
       hints.push((r.paired_plain_nas ? '时序关联，非解密：' : '流程推测：') + r.inferred_name);
       if (bySeq.has(r.inference_seq)) refs.push(r.inference_seq);
     }
+    if (r.qxdm_backstep) hints.push('基带时标回退，保留接收顺序');
+    if (r.clock_status === 'discontinuity') hints.push('时钟跳变，从新时钟段重新校准');
     if (r.diag_ambiguous) hints.push('DIAG 关联有歧义，不影响正文解码');
     if (r.truncated) hints.push('已保留 ' + r.length + ' / ' + (r.declared_payload_len ?? '?') + ' B');
     function event(v, layer, name, depth, src, links) {
@@ -143,6 +148,14 @@ function buildFlow(items, status = {}) {
         name:name || layer,level,quality:label,refs:links,channel:depth ? '' : r.channel,
         hint:depth ? '' : hints.join(' · ')};
       if (depth) e.parentSeq = r.seq;
+      if (r.clock_status === 'estimated' && num(r.modem_relative_us) != null && r.clock_domain) {
+        e.domain = r.clock_domain + ' / ' + r.clock_epoch;
+        e.relativeUs = r.modem_relative_us;
+      }
+      if (depth === 1 && v.observation_link === 'candidate' && bySeq.get(v.observation_seq)?.candidate_parent_seq === r.seq) {
+        e.observationSeq = v.observation_seq;
+        e.hint = '同方向、长度相符的观测候选，未验证正文一致';
+      }
       if (layer === 'RRC') {
         e.tx = num(v.rrc_tx);
         if (level === 'ok') {
@@ -173,7 +186,25 @@ function buildFlow(items, status = {}) {
       }
     } else nas(r,0,source(r),refs);
   }
-  return {events,procedures:procedures(events),rawCount:rows.length,hiddenHeaders,pending,total:status.count || rows.length};
+  const counts = {decoded:0, embedded:0, candidates:0, partial:0, protected:0};
+  for (const r of rows) {
+    if (r.evidence === 'decoded' || r.evidence === 'decrypted') counts.decoded++;
+    if (r.truncated || r.incomplete_segments) counts.partial++;
+    if (r.candidate_parent_seq) counts.candidates++;
+    for (const c of r.embedded_nas || []) {
+      if (c.evidence === 'embedded' && !c.direct_seq) counts.embedded++;
+      if (c.evidence === 'protected') counts.protected++;
+    }
+  }
+  return {events,procedures:procedures(events),rawCount:rows.length,hiddenHeaders,pending,total:status.count || rows.length,counts,status};
+}
+
+// Presentation only. Never infer procedures from a mixture of clock domains.
+function timeline(events, mode) {
+  if (!mode || mode === 'host') return events;
+  if (mode === 'seq') return events.slice().sort((a,b) => a.seq-b.seq);
+  return events.filter(e => e.domain === mode).map(e => ({...e,ms:e.relativeUs/1000}))
+    .sort((a,b) => a.ms-b.ms || a.seq-b.seq);
 }
 
 function renderFlow(root, model, openDetail) {
@@ -273,7 +304,7 @@ function renderFlow(root, model, openDetail) {
     draw();
   }
   function procKey(p) { return JSON.stringify([p.rat, p.title, p.key, (p.refs || [])[0]]); }
-  function ms(n) { return Number.isFinite(n) ? n + ' ms' : '—'; }
+  function ms(n) { return Number.isFinite(n) ? Math.round(n*1000)/1000 + ' ms' : '—'; }
   function nav(parent, prop, pages) {
     const bar = add(parent, 'div', 'fp-tools');
     const go = delta => { state[prop] += delta; draw(prop === 'page'); };
@@ -315,9 +346,12 @@ function renderFlow(root, model, openDetail) {
       }
     } else if (events.length) add(top, 'div', 'fp-dim', '还没有可识别的流程，以下按接收时间展示。');
     const filter = selected ? new Set(selected.refs || []) : null;
+    const domains = [...new Set(events.map(e => e.domain).filter(Boolean))];
+    if (!domains.includes(state.timeline) && state.timeline !== 'seq') state.timeline = 'host';
+    const shown = timeline(events, state.timeline);
     const rows = [];
     let prev = null, visible = 0, run = null;
-    for (const e of events) {
+    for (const e of shown) {
       if (filter && !filter.has(e.seq) && !filter.has(e.parentSeq) && !(e.refs || []).some(id => filter.has(id))) continue;
       visible++;
       const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source].join('|') : '';
@@ -336,8 +370,23 @@ function renderFlow(root, model, openDetail) {
     if (model.hiddenHeaders) notes.push('仅日志头 ' + model.hiddenHeaders + ' 条未绘制');
     if (model.pending) notes.push('待解码 ' + model.pending);
     add(top, 'div', 'fp-dim', notes.join(' · '));
-    add(top, 'div', 'fp-dim', '按本窗口接收时间排列，Δ 为相邻事件间隔。核心网列为逻辑对端，非接口实测。摘要按观测归组，缺步骤不等于失败。');
+    const s = model.status || {}, c = model.counts;
+    if (c) add(top, 'div', 'fp-dim', `窗口已解码 ${c.decoded} · 截断或缺片 ${c.partial} · 内嵌无直接副本 ${c.embedded} · 内嵌密文 ${c.protected} · 仅头候选 ${c.candidates}`);
+    if (s.scheduler_effective) {
+      const sched = `调度 ${s.scheduler_effective} / ${s.scheduler_priority}` + (s.scheduler_set_rc > 0 ? `，申请失败 rc=${s.scheduler_set_rc}` : '');
+      add(top, 'div', 'fp-dim', sched + ` · 全场 B821 198–202 ms：${s.b821_cadence_200ms}/${s.b821_pairs}，排除寻呼 ${s.b821_non_pcch_cadence_200ms}/${s.b821_non_pcch_pairs} · 时标回退 ${s.b821_qxdm_backsteps}`);
+    }
+    const domainView = domains.includes(state.timeline);
+    add(top, 'div', 'fp-dim', (domainView ? `仅显示同域已校准估计，隐藏 ${events.length-shown.length} 项。` :
+      state.timeline === 'seq' ? '按记录序号，时间仍为主机接收时间。' : '按本窗口接收时间排列。') + '摘要始终按接收归组，核心网为逻辑对端，缺步骤不等于失败。');
     const tools = add(top, 'div', 'fp-tools');
+    const select = add(tools, 'select', '');
+    select.setAttribute('aria-label','时间轴');
+    for (const [key,label] of [['host','主机接收'],['seq','原始序号'],...domains.map(d => [d,'基带估计 · '+d])]) {
+      const opt = add(select,'option','',label); opt.value = key;
+    }
+    select.value = state.timeline;
+    select.onchange = () => {state.timeline = select.value;state.page = 0;state.expanded.clear();draw(true);};
     if (selected) button(tools, '取消筛选 · ' + selected.title, () => { state.selected = ''; state.page = 0; draw(true); }, 'clear');
     button(tools, state.fold ? '展开重复消息' : '折叠寻呼、广播与测量', () => {
       state.fold = !state.fold; state.page = 0; state.expanded.clear(); draw(true);
@@ -378,6 +427,7 @@ function renderFlow(root, model, openDetail) {
       for (const [key, label] of [['tx','事务'],['psi','PSI'],['pti','PTI']]) if (e[key] != null) add(meta, 'span', '', label + ' ' + e[key]);
       if (e.cause != null) add(meta, 'span', 'fp-warn', '原因：' + e.cause);
       ref(meta, e.parentSeq, '父记录 ', 'parent:' + e.seq);
+      ref(meta, e.observationSeq, '仅头候选 ', 'observation:' + e.seq);
       refs(meta, (e.refs || []).filter(id => id !== e.seq && id !== e.parentSeq), 'refs:' + e.seq + ':' + e.depth);
       if (row.count > 1) button(meta, row.expanded ? '收起本组' : '×' + row.count + ' · 至 ' + ms(row.end) + ' · 展开', () => toggle(row.foldKey), row.foldKey);
       if (e.hint) add(body, 'div', 'fp-hint', e.hint);
@@ -425,7 +475,7 @@ function mount(root, raw, items, status, openDetail) {
     if (!show) return;
     const cid = status.capture_id || items[0]?.capture_id;
     if (ui.cid !== cid) { ui.cid = cid; delete ui.plot.__u60FlowState; ui.signature = null; }
-    const signature = JSON.stringify([cid,status.count,items]);
+    const signature = JSON.stringify([cid,status.count,status.scheduler_effective,status.b821_pairs,items]);
     if (signature === ui.signature) return;
     const model = buildFlow(items, status);
     renderFlow(ui.plot,model,seq => openDetail(seq,cid));
@@ -433,7 +483,7 @@ function mount(root, raw, items, status, openDetail) {
   };
   ui.update();
 }
-const api = {buildFlow,source,quality,evidence,mount,renderFlow};
+const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else global.U60SignalFlow = api;
 })(typeof window === 'undefined' ? globalThis : window);

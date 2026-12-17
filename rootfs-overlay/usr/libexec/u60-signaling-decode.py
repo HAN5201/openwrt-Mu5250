@@ -677,7 +677,7 @@ def _nas_summary(detail, rat, payload):
     out = {k: detail[k] for k in ('name', 'decoded', 'psi', 'pti', 'cause_code', 'cause_text',
                                   'security_header_type', 'security_header_label', 'outer_name', 'inner_name')
            if detail.get(k) is not None}
-    out.update(nas_encrypted=bool(detail.get('nas_encrypted')),
+    out.update(nas_bytes=len(payload), nas_encrypted=bool(detail.get('nas_encrypted')),
                nas_decrypted=bool(detail.get('nas_decrypted')))
     if payload:
         if rat == 'NR':
@@ -1129,6 +1129,148 @@ def _observe_record_nas(capture_id, record):
             NAS_CRYPTO.observe_nas_bytes(capture_id, rat, embedded)
 
 
+def _host_us(record, stem='recv_mono'):
+    us = record.get(stem + '_us')
+    if type(us) is int and us >= 0:
+        return us
+    ms = record.get(stem + '_ms')
+    return ms * 1000 if type(ms) is int and ms >= 0 else None
+
+
+class CaptureClocks:
+    """Validate the candidate 1.25 ms coarse QXDM tick, never assume a UTC epoch.
+
+    One independent domain per capture/RAT/source. Ignore unverified low bits.
+    A relative origin is the first arrival, not an absolute transmit timestamp.
+    """
+    def __init__(self):
+        self.domains = {}
+
+    def observe(self, r):
+        host = _host_us(r)
+        meta = {'host_precision': 'us' if type(r.get('recv_mono_us')) is int else 'ms',
+                'qxdm_valid': False, 'clock_status': 'unavailable'}
+        if host is None:
+            meta['host_precision'] = 'unknown'
+        raw = r.get('qxdm_ts')
+        if (host is None or r.get('opaque') or r.get('diag_observed') or r.get('qxdm_valid') is False
+                or not isinstance(raw, str) or not re.fullmatch('[0-9a-fA-F]{16}', raw)):
+            return meta
+        q = int(raw, 16)
+        ticks = q >> 16
+        if not ticks:
+            return meta
+        name = '%s:%s' % (r.get('rat', 'unknown'), r.get('source') or 'zlog')
+        key = (r.get('capture_id'), name)
+        state = self.domains.get(key)
+        back = bool(state and q < state['prev'])
+        # A small inversion may be a delayed event. Do not silently clamp or
+        # reorder it. A large discontinuity starts an independent epoch.
+        reset = state and (host < state['last'] or
+                           abs((ticks - (state['prev'] >> 16)) * 1250 - (host - state['last'])) > 2000000)
+        if not state or reset:
+            state = {'epoch': state['epoch'] + 1 if state else 0, 'anchor': ticks,
+                     'origin': host, 'count': 0, 'residuals': []}
+            self.domains[key] = state
+        state.update(last=host, prev=q, count=state['count'] + 1)
+        relative = (ticks - state['anchor']) * 1250
+        elapsed = host - state['origin']
+        residual = elapsed - relative
+        samples = state['residuals']
+        samples.append(residual)
+        if len(samples) > 32:
+            samples.pop(0)
+        meta.update(qxdm_valid=True, clock_domain=name, clock_epoch=state['epoch'],
+                    clock_status='pending', qxdm_backstep=back)
+        if reset:
+            meta['clock_status'] = 'discontinuity'
+        elif back:
+            meta['clock_status'] = 'backstep'
+        elif elapsed >= 5000000 and state['count'] >= 8:
+            # Bound both accumulated scale drift and local timing spread.
+            # Median offset is only a presentation estimate, never a link key.
+            ordered = sorted(samples)
+            median = ordered[len(ordered) // 2]
+            spread = ordered[-1] - ordered[0]
+            if abs(residual) <= 500000 + elapsed // 100 and spread <= 1000000:
+                meta.update(clock_status='estimated', modem_relative_us=relative,
+                            modem_est_mono_us=state['origin'] + relative + median,
+                            clock_spread_us=spread, clock_tick_us=1250)
+            else:
+                meta['clock_status'] = 'unstable'
+        return meta
+
+
+def _evidence(record, item, embedded=False):
+    if record.get('diag_observed') or record.get('opaque'):
+        return 'header_only'
+    if record.get('incomplete_segments'):
+        return 'incomplete'
+    if record.get('truncated'):
+        return 'prefix' if item.get('rrc_prefix_type') else 'truncated'
+    if item.get('nas_encrypted') and not item.get('nas_decrypted') and record.get('layer') != 'RRC':
+        return 'protected'
+    if item.get('decoded') is not True:
+        return 'undecoded' if item.get('decoded') is False else 'pending'
+    if item.get('nas_decrypted') and record.get('layer') != 'RRC':
+        return 'decrypted'
+    return 'embedded' if embedded else 'decoded'
+
+
+def _link_observations(records, metadata):
+    """An independent DIAG header can corroborate, never supply, an embedded PDU.
+
+    Compare NR standalone log size (12-byte log + 7-byte NAS header) only for
+    decoded plain NAS with a known direction. No global time, sequence or
+    body is manufactured for a header. Reject ambiguous and many-to-one links.
+    """
+    heads, children = {}, []
+    for seq, r in records.items():
+        item = metadata.get(str(seq))
+        if item is None:
+            continue
+        item['evidence'] = _evidence(r, item)
+        if item.get('paired_plain_nas'):
+            item['hint_evidence'] = 'time_pair'
+        elif item.get('inferred_name'):
+            item['hint_evidence'] = 'inferred'
+        if item.get('diag_ambiguous') or r.get('diag_ambiguous'):
+            item['diag_ambiguous'] = True
+        cid = r.get('capture_id')
+        timestamp = _host_us(r)
+        direction = r.get('direction')
+        eligible = (cid and r.get('rat') == 'NR' and timestamp is not None and
+                    direction in ('uplink', 'downlink'))
+        if eligible and r.get('diag_observed') and r.get('dropped_in_zlog'):
+            key = (cid, direction, r.get('log_id'), r.get('diag_item_len'))
+            heads.setdefault(key, []).append((seq, timestamp))
+        for idx, child in enumerate(item.get('embedded_nas') or ()):
+            child['evidence'] = _evidence(child, child, True)
+            if (not eligible or r.get('layer') != 'RRC' or item['evidence'] != 'decoded' or
+                    child['evidence'] != 'embedded' or child.get('direct_seq') or
+                    child.get('security_header_type') not in (None, 0) or not child.get('name')):
+                continue
+            pair = {'5GMM': ('B80B', 'B80A'), '5GSM': ('B801', 'B800')}.get(child.get('protocol'))
+            size = child.get('nas_bytes')
+            if pair and type(size) is int and size >= 3:
+                key = (cid, direction, pair[direction == 'downlink'], size + 19)
+                children.append((seq, idx, timestamp, key))
+    used, candidates = {}, []
+    for parent, idx, stamp, key in children:
+        choices = [(seq, ts - stamp) for seq, ts in heads.get(key, ()) if abs(ts - stamp) <= 600000]
+        for seq, _ in choices:
+            used[seq] = used.get(seq, 0) + 1
+        if len(choices) == 1:
+            candidates.append((parent, idx, *choices[0]))
+    for parent, idx, seq, delta in candidates:
+        if used[seq] != 1:
+            continue
+        child = metadata[str(parent)]['embedded_nas'][idx]
+        child.update(observation_seq=seq, observation_delta_us=delta, observation_link='candidate')
+        metadata[str(seq)].update(candidate_parent_seq=parent, candidate_child_index=idx,
+                                  candidate_name=child['name'], observation_link='candidate')
+
+
 class CaptureIndex:
     """Index complete JSONL records from one capture, advancing in bounded batches."""
     def __init__(self):
@@ -1139,6 +1281,8 @@ class CaptureIndex:
         self.mtime = None
         self.crypto_fp = ''
         self.entries = {}
+        self.clocks = CaptureClocks()
+        self.signals = {}
         self.context = {}
         self.last_nas = None
         self.plain_nas = []
@@ -1147,7 +1291,7 @@ class CaptureIndex:
         self._pair_cache_sig = None
         self.pending = False
 
-    def refresh(self, handle):
+    def refresh(self, handle, max_bytes=None):
         info = os.fstat(handle.fileno())
         identity = (info.st_dev, info.st_ino)
         cur_fp = NAS_CRYPTO.active_key_fingerprint() if NAS_CRYPTO is not None else ''
@@ -1162,7 +1306,7 @@ class CaptureIndex:
             self.identity = identity
         self.crypto_fp = cur_fp
         self.prefix, self.mtime = prefix, info.st_mtime_ns
-        self.size = info.st_size
+        self.size = min(info.st_size, max_bytes) if max_bytes is not None else info.st_size
         handle.seek(self.offset)
         stop = min(self.size, self.offset + INDEX_BATCH)
         scanned = 0
@@ -1191,6 +1335,11 @@ class CaptureIndex:
             eligible = not record.get('diag_observed') and (
                 record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
             self.entries[seq] = (start, len(line), key, eligible)
+            # Store only scalar evidence, never full raw or decoded bodies.
+            meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed',
+                    'diag_item_len','dropped_in_zlog','truncated','incomplete_segments','diag_ambiguous',
+                    'recv_mono_us','recv_mono_ms','source','opaque') if k in record}
+            self.signals[seq] = (meta, self.clocks.observe(record))
             identity = record.get('capture_id')
             if cur_fp:
                 _observe_record_nas(identity, record)
@@ -1233,6 +1382,7 @@ class CaptureIndex:
             if len(self.entries) > INDEX_LIMIT:
                 oldest = next(iter(self.entries))
                 self.entries.pop(oldest)
+                self.signals.pop(oldest, None)
                 self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
 
@@ -1594,10 +1744,10 @@ def _link_embedded(row_contexts, snapshot, metadata):
             metadata[str(seq)]['parent_seq'] = parent
 
 
-def decode_names(path, limit, lane=None):
+def decode_names(path, limit, lane=None, *, cached_only=False):
     names, directions, metadata = {}, {}, {}
     misses = []
-    row_contexts = []
+    row_contexts, signals = [], {}
     with INDEX_LOCK:
         try:
             with open(path, 'rb') as handle:
@@ -1605,7 +1755,9 @@ def decode_names(path, limit, lane=None):
                 rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
                 for seq, (_, _, key, eligible) in rows:
                     row_contexts.append((seq, key, CAPTURE_INDEX.context.get(seq)))
-                    if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
+                    if seq in CAPTURE_INDEX.signals:
+                        signals[seq] = CAPTURE_INDEX.signals[seq]
+                    if not cached_only and eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
                         record = CAPTURE_INDEX.read(handle, seq)
                         if record is not None:
                             misses.append((key, record))
@@ -1661,6 +1813,13 @@ def decode_names(path, limit, lane=None):
                 item.pop('nas_security_types', None)
                 metadata[str(seq)] = item
     _link_embedded(row_contexts, name_snap, metadata)
+    scoped = {}
+    for seq, (record, clock) in signals.items():
+        if record.get('capture_id'):
+            item = metadata.setdefault(str(seq), {})
+            item.update(clock, capture_id=record['capture_id'])
+            scoped[seq] = record
+    _link_observations(scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
             'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
@@ -1748,6 +1907,26 @@ def with_nas_hint(record, detail, path=None):
     return detail
 
 
+def _detail_evidence(record, detail):
+    # Cache entries are shared across captures: only attach window-dependent
+    # fields to a copy. Do not trigger background decoding from a detail call.
+    out = dict(detail, evidence=_evidence(record, detail))
+    seq = record.get('seq')
+    if record.get('capture_id') and type(seq) is int:
+        with INDEX_LOCK:
+            entry = CAPTURE_INDEX.signals.get(seq)
+            if entry and entry[0].get('capture_id') == record['capture_id']:
+                out.update(entry[1])
+        if record.get('diag_observed') or detail.get('embedded_nas') or record.get('layer') == 'NAS':
+            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
+            if meta.get('capture_id') == record['capture_id']:
+                for k in ('parent_seq', 'inner_seq', 'embedded_nas', 'candidate_parent_seq',
+                          'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
+                    if k in meta:
+                        out[k] = meta[k]
+    return out
+
+
 def worker_response(command, lane):
     if command == 'PING':
         with STATE_LOCK:
@@ -1764,7 +1943,7 @@ def worker_response(command, lane):
         return {'ok': False, 'error': 'index_pending' if pending else 'record_not_found',
                 'seq': sequence}
     if record.get('diag_observed') is True:
-        return {'ok': True, 'record': record, 'detail': diag_metadata_detail(record)}
+        return {'ok': True, 'record': record, 'detail': _detail_evidence(record, diag_metadata_detail(record))}
     detail = cached_detail(detail_cache_key(record))
     cache_hit = detail is not None
     if not cache_hit:
@@ -1778,7 +1957,7 @@ def worker_response(command, lane):
             detail, cache_hit = outcome[0]
         finally:
             lane.detail_slots.release()
-    detail = with_nas_hint(record, detail)
+    detail = _detail_evidence(record, with_nas_hint(record, detail))
     if detail.get("name"):
         record["name"] = detail["name"]
     if detail.get("direction"):
@@ -1982,36 +2161,69 @@ def _pcap_dissector_name(record):
 
 
 def _load_records_and_details(path, decode_details=True):
-    records = []
-    if not os.path.exists(path):
-        return records
-    with INDEX_LOCK:
-        with open(path, 'rb') as handle:
-            CAPTURE_INDEX.refresh(handle)
-    with open(path, 'r', encoding='utf-8', errors='replace') as handle:
-        for line in handle:
-            if not line.endswith('\n'):
-                continue
-            stripped = line.strip()
-            if not stripped:
-                continue
+    # Bound reads to the initial file length. The worker's sliding index can
+    # evict earlier sequences, so never treat it as the export manifest.
+    try:
+        handle = open(path, 'rb')
+    except FileNotFoundError:
+        return []
+    records, groups = [], {}
+    clocks = CaptureClocks()
+    with handle:
+        size = os.fstat(handle.fileno()).st_size
+        with INDEX_LOCK:
+            CAPTURE_INDEX.refresh(handle, size)
+            while CAPTURE_INDEX.pending and CAPTURE_INDEX.offset < size:
+                before = CAPTURE_INDEX.offset
+                CAPTURE_INDEX.refresh(handle, size)
+                if CAPTURE_INDEX.offset <= before:
+                    break
+        handle.seek(0)
+        while handle.tell() < size:
+            line = handle.readline(size - handle.tell())
+            if not line or not line.endswith(b'\n'):
+                break
             try:
-                record = json.loads(stripped)
-            except Exception:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 records.append(record)
     if not decode_details:
         return [(r, None) for r in records]
-    pass1 = []
+    pairs = []
     for record in records:
-        if record.get('diag_observed') is True:
-            detail = diag_metadata_detail(record)
-        else:
-            detail, _ = decode_record_cached(record)
-        pass1.append((record, detail))
-    return [(record, detail if record.get('diag_observed') is True else with_nas_hint(record, detail, path=path))
-            for record, detail in pass1]
+        seq = record.get('seq')
+        cid = record.get('capture_id')
+        key = detail_cache_key(record)
+        item = clocks.observe(record)
+        pairs.append((record, item))
+        contexts, snapshot, metadata, by_seq = groups.setdefault(cid, ([], {}, {}, {}))
+        detail, _ = decode_record_cached(record)
+        # Avoid retaining ASN.1 trees and text for the entire capture.
+        item.update({k: v for k, v in detail.items() if k not in ('value','text','message','errors')})
+        item['evidence'] = _evidence(record, item)
+        if 'embedded_nas' in item:
+            item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+        if type(seq) is not int or seq <= 0:
+            continue
+        by_seq[seq] = record
+        metadata[str(seq)] = item
+        received = record.get('recv_mono_ms')
+        if cid and type(received) is int:
+            contexts.append((seq, key, (cid, received, None, record.get('direction'),
+                                        record.get('layer'), record.get('rat'))))
+        if not record.get('diag_observed'):
+            snapshot[key] = (detail.get('name'), detail.get('direction'),
+                             {'_flow': _flow_cache(record, detail)})
+    for contexts, snapshot, metadata, by_seq in groups.values():
+        for seq, r in by_seq.items():
+            item = metadata[str(seq)]
+            if len(groups) == 1 and r.get('layer') == 'RRC' and item.get('nas_encrypted'):
+                item.update(with_nas_hint(r, item, path=path))
+        _link_embedded(contexts, snapshot, metadata)
+        _link_observations(by_seq, metadata)
+    return pairs
 
 
 def export_decoded_jsonl(path, out_stream):
@@ -2019,7 +2231,12 @@ def export_decoded_jsonl(path, out_stream):
     written = 0
     for record, detail in pairs:
         out = dict(record)
-        for stale in ('inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas'):
+        out['schema_version'] = 3
+        out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
+        for stale in ('inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+                      'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
+                      'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
+                      'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
             out.pop(stale, None)
         raw_name = record.get('name')
         if detail.get('name'):
@@ -2035,6 +2252,10 @@ def export_decoded_jsonl(path, out_stream):
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
+            'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
+            'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
+            'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
+            'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
         ):
             if field in detail and detail[field] is not None:
                 out[field] = detail[field]
@@ -2111,11 +2332,7 @@ def export_pcap(path, out_bin_stream):
             frame = _build_exported_pdu_frame(record)
             if not frame:
                 continue
-            ts_ms = int(record.get('ts_ms') or 0)
-            if ts_ms < 0:
-                ts_ms = 0
-            ts_sec = ts_ms // 1000
-            ts_usec = (ts_ms % 1000) * 1000
+            ts_sec, ts_usec = divmod(_host_us(record, 'ts') or 0, 1000000)
             out_bin_stream.write(struct.pack('<IIII', ts_sec, ts_usec, len(frame), len(frame)))
             out_bin_stream.write(frame)
             written += 1
@@ -2153,6 +2370,19 @@ def _format_pcapng_comment(record, detail):
     name = det.get('name') or record.get('name')
     if name:
         parts.append(str(name))
+    parts.append('source=' + str(record.get('source') or 'zlog'))
+    parts.append('time=' + ('host-us' if type(record.get('ts_us')) is int else 'host-ms'))
+    for field in ('evidence', 'hint_evidence', 'rrc_tx', 'parent_seq', 'inner_seq', 'inference_seq',
+                  'outer_name', 'inner_name', 'psi', 'pti', 'clock_status', 'clock_epoch', 'modem_relative_us'):
+        if det.get(field) is not None:
+            parts.append('%s=%s' % (field, det[field]))
+    for child in det.get('embedded_nas') or ():
+        parts.append('embedded=' + str(child.get('name') or 'NAS'))
+        for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence'):
+            if child.get(field) is not None:
+                parts.append('child.%s=%s' % (field, child[field]))
+    if record.get('diag_ambiguous'):
+        parts.append('ambiguous DIAG match')
     if det.get('security_header_label'):
         parts.append(str(det['security_header_label']))
     if det.get('inferred_name'):
@@ -2163,7 +2393,7 @@ def _format_pcapng_comment(record, detail):
     if record.get('incomplete_segments'):
         parts.append('缺片 mask=0x%x' % int(record.get('missing_mask') or 0))
     if record.get('dropped_in_zlog'):
-        parts.append('ZLOG覆写漏采 diag_seq=%s' % record.get('diag_seq'))
+        parts.append('仅日志头，未匹配 diag_seq=%s' % record.get('diag_seq'))
     if record.get('truncated') and record.get('declared_payload_len'):
         plen = len(record.get('payload_hex') or '') // 2
         parts.append('截断 %d/%s B' % (plen, record['declared_payload_len']))
@@ -2206,6 +2436,8 @@ def export_pcapng(path, out_bin_stream):
         pairs = _load_records_and_details(path, decode_details=False)
     written = 0
     for record, detail in pairs:
+        if detail and detail.get('direction'):
+            record = dict(record, direction=detail['direction'])
         parts = _build_exported_pdu_parts(record)
         if not parts:
             continue
@@ -2215,10 +2447,7 @@ def export_pcapng(path, out_bin_stream):
         decl_payload_len = record.get('declared_payload_len')
         if record.get('truncated') and isinstance(decl_payload_len, int) and decl_payload_len > len(payload):
             orig_len = len(tlvs) + decl_payload_len
-        ts_ms = int(record.get('ts_ms') or 0)
-        if ts_ms < 0:
-            ts_ms = 0
-        ts_us = ts_ms * 1000
+        ts_us = _host_us(record, 'ts') or 0
         ts_high = (ts_us >> 32) & 0xFFFFFFFF
         ts_low = ts_us & 0xFFFFFFFF
         comment = _format_pcapng_comment(record, detail)

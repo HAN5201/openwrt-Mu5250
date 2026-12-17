@@ -793,6 +793,73 @@ class SignalingDecodeTest(unittest.TestCase):
                 self.assertEqual(meta25["inference_seq"], 24)
                 self.assertEqual(meta25["inference_delay_ms"], 1)
 
+    def test_clock_domain_and_discontinuity(self):
+        clocks = DECODER['CaptureClocks']()
+        def row(t, tick, **kwargs):
+            r = dict(capture_id='a', recv_mono_us=t, rat='NR', qxdm_ts='%016x' % (tick << 16))
+            return clocks.observe(dict(r, **kwargs))
+        self.assertFalse(row(1, 200, diag_observed=True)['qxdm_valid'])
+        self.assertFalse(row(1, 0)['qxdm_valid'])
+        for i in range(8):
+            m = row(101+i*1000000, 10000+i*800)
+        self.assertEqual(m['modem_relative_us'], 7000000)
+        self.assertEqual(m['modem_est_mono_us'], 7000101)
+        self.assertEqual(m['clock_spread_us'], 0)
+        self.assertEqual(row(7000200, 15599)['clock_status'], 'backstep')
+        self.assertEqual(row(7000400, 15598, source='diag_dci')['clock_status'], 'pending')
+        self.assertEqual(row(7000400, 15598, capture_id='new')['clock_status'], 'pending')
+        self.assertEqual(row(7000400, 15598, rat='LTE')['clock_status'], 'pending')
+        reset = row(7000300, 100)
+        self.assertEqual(reset['clock_epoch'], 1)
+        self.assertEqual(reset['clock_status'], 'discontinuity')
+        self.assertNotIn('modem_relative_us', reset)
+
+    def test_provenance_candidate_requires_bidirectional_uniqueness(self):
+        head = dict(capture_id='a', rat='NR', layer='NAS', direction='uplink', log_id='B80B',
+                    recv_mono_us=500001, diag_item_len=42, dropped_in_zlog=True, diag_observed=True)
+        rrc = dict(capture_id='a', rat='NR', layer='RRC', direction='uplink',recv_mono_us=100001)
+        child = dict(name='Registration request',decoded=True,nas_bytes=23,protocol='5GMM')
+        def run(rows, **kwargs):
+            meta = {str(s):{} if r.get('diag_observed') else dict(decoded=True, embedded_nas=[dict(child,**kwargs)])
+                    for s,r in rows.items()}
+            DECODER['_link_observations'](rows,meta)
+            return meta
+        linked = run({1:rrc,2:head})
+        self.assertEqual(linked['1']['embedded_nas'][0]['observation_seq'],2)
+        self.assertEqual(linked['2']['candidate_parent_seq'],1)
+        self.assertEqual(linked['2']['evidence'],'header_only')
+        self.assertNotIn('decoded',linked['2'])
+        for other in (rrc,head):
+            self.assertNotIn('candidate_parent_seq',run({1:rrc,2:head,3:other})['2'])
+        for bad in (dict(diag_item_len=41),dict(capture_id='b'),dict(direction='downlink'),
+                    dict(recv_mono_us=700002),dict(log_id='B821')):
+            self.assertNotIn('candidate_parent_seq',run({1:rrc,2:dict(head,**bad)})['2'])
+        for bad in (dict(nas_encrypted=True),dict(direct_seq=5),dict(decoded=False)):
+            self.assertNotIn('candidate_parent_seq',run({1:rrc,2:head},**bad)['2'])
+
+    def test_export_uses_real_microseconds_and_keeps_repeated_sequences(self):
+        r = dict(seq=1, capture_id='a', ts_ms=1700000000000, ts_us=1700000000000123,
+                 recv_mono_us=1234567, recv_mono_ms=1234, rat='NR', layer='RRC', channel='UL_CCCH',
+                 pdu_id=7, version=26, direction='uplink', payload_hex='1359cbd5a326')
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td,'a.jsonl')
+            path.write_text(json.dumps(r)+'\n'+json.dumps(dict(r,capture_id='b'))+'\n'+json.dumps(r))
+            buf = io.BytesIO()
+            self.assertEqual(DECODER['export_pcap'](str(path),buf),2)
+            self.assertEqual(struct.unpack_from('<II',buf.getvalue(),24),(1700000000,123))
+            ng=io.BytesIO()
+            self.assertEqual(DECODER['export_pcapng'](str(path),ng),2)
+            data=ng.getvalue(); pos=0
+            for _ in range(2):
+                pos += struct.unpack_from('<I',data,pos+4)[0]
+            hi,lo=struct.unpack_from('<II',data,pos+12)
+            self.assertEqual((hi<<32)|lo,r['ts_us'])
+            self.assertIn(b'evidence=decoded',data)
+            self.assertIn(b'time=host-us',data)
+            buf = io.StringIO()
+            self.assertEqual(DECODER['export_decoded_jsonl'](str(path),buf),2)
+            self.assertEqual([json.loads(s)['capture_id'] for s in buf.getvalue().splitlines()],['a','b'])
+
     def test_export_decoded_jsonl_enriches_rrc_and_nas(self):
         r85_hex = (
             "10c00880e8a3e7e00417a000bf264f011440106f21625ba2e02f0702b0103770"

@@ -379,7 +379,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261216-p2';
+			script.src = '/u60/sig-flow.js?v=20261217-p3a';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);
@@ -867,7 +867,7 @@ return view.extend({
 		if (shtLabel)
 			metaItems.push(metaBox('NAS 安全头 (SHT)', shtLabel));
 		if (rec.recv_mono_ms != null)
-			metaItems.push(metaBox('主机接收时间（单调毫秒）', rec.recv_mono_ms));
+			metaItems.push(metaBox('主机接收时间（单调）', rec.recv_mono_us != null ? rec.recv_mono_us + ' µs' : rec.recv_mono_ms + ' ms'));
 		if (rec.dnn)
 			metaItems.push(metaBox('DNN', rec.dnn));
 		if (Array.isArray(rec.five_qi) && rec.five_qi.length)
