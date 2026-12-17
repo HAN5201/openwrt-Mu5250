@@ -22,6 +22,7 @@ function quality(r) {
 }
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
+    r.radio?.summary,
     r.candidate_parent_seq ? '同长候选：#' + r.candidate_parent_seq + ' 内嵌 ' + r.candidate_name + '（非正文匹配）' : '',
     r.qxdm_backstep ? '基带时标回退' : r.clock_status === 'discontinuity' ? '新时钟段' : '',
     r.clock_status === 'estimated' && num(r.modem_relative_us) != null ? '基带相对估计 ' + r.modem_relative_us / 1000 + ' ms' : '',
@@ -174,6 +175,7 @@ function buildFlow(items, status = {}) {
       if (layer === 'RRC') {
         e.tx = num(v.rrc_tx);
         if (level === 'ok') {
+          if (v.radio?.summary) e.radio = v.radio;
           if (/^paging$/i.test(name)) e.group='寻呼';
           if (/^(mib|sib\d+|systemInformation.*)$/i.test(name)) e.group='广播';
           if (/^measurementReport$/i.test(name)) e.group='测量';
@@ -375,7 +377,7 @@ function renderFlow(root, model, openDetail) {
     for (const e of shown) {
       if (filter && !filter.has(e.seq) && !filter.has(e.parentSeq) && !(e.refs || []).some(id => filter.has(id))) continue;
       visible++;
-      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source].join('|') : '';
+      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
       const item = { e, prev, group, foldKey: 'batch:' + e.seq, count: 1, end: e.ms };
       if (group && run && run.group === group) {
         run.count++; run.end = e.ms;
@@ -460,6 +462,38 @@ function renderFlow(root, model, openDetail) {
       refs(meta, (e.refs || []).filter(id => id !== e.seq && id !== e.parentSeq), 'refs:' + e.seq + ':' + e.depth);
       if (row.count > 1) button(meta, row.expanded ? '收起本组' : '×' + row.count + ' · 至 ' + ms(row.end) + ' · 展开', () => toggle(row.foldKey), row.foldKey);
       if (e.hint) add(body, 'div', 'fp-hint', e.hint);
+      if (e.radio) {
+        const info = e.radio, key = 'radio:' + e.seq;
+        const panel = add(body,'details','fp-network');
+        panel.open = state.expanded.has(key);
+        panel.ontoggle = () => {
+          if (root.contains(panel)) panel.open ? state.expanded.add(key) : state.expanded.delete(key);
+        };
+        add(panel,'summary','',info.summary);
+        if (info.compact) add(panel,'div','fp-dim','列表已精简，点击记录序号查看完整无线详情。');
+        const rule = v => [v.event, v.ttt_ms != null ? `TTT ${v.ttt_ms} ms` : '',
+          v.hysteresis_db != null ? `迟滞 ${v.hysteresis_db} dB` : '', v.offset_db != null ? `偏移 ${v.offset_db} dB` : '',
+          ...(v.thresholds || []).map(t => `${t.quantity || t.field} 门限索引 ${t.raw}`)].filter(Boolean).join(' · ');
+        if (info.match) {
+          add(panel,'div','',`已观测配置关联 · ${rule(info.match)}，不代表实测触发条件已满足`);
+          refs(panel,[info.match.link_seq,info.match.object_seq,info.match.report_seq],key+':cfg');
+        } else if (info.measurement) add(panel,'div','fp-dim','当前窗口无完整配置映射，不能确认触发事件');
+        for (const ob of info.config?.objects || []) add(panel,'div','',`对象 ${ob.id} · ${ob.rat || '未知制式'} · ARFCN ${ob.arfcn ?? '未知'}`);
+        for (const v of info.config?.reports || []) add(panel,'div','',`规则 ${v.id} · ${rule(v) || '未识别'}`);
+        for (const v of info.config?.links || []) add(panel,'div','',`measId ${v.id} → 对象 ${v.object_id} / 规则 ${v.report_id}`);
+        const quantities = v => ['rsrp','rsrq','sinr'].filter(k => v[k+'_range']).map(k => `${k.toUpperCase()} ${v[k+'_range']} (${v[k]})`).join(' · ');
+        for (const c of info.measurement?.cells || []) {
+          add(panel,'div','',`${({serving:'服务',neighbor:'邻区',best:'最佳邻区'})[c.role]} · ${c.rat} ${c.ref} · PCI ${c.pci ?? '未知'} · ${quantities(c)}`);
+          for (const b of c.beams || []) add(panel,'div','fp-dim',`↳ ${c.ref} #${b.index} · ${quantities(b)}`);
+        }
+        if (info.measurement?.partial) add(panel,'div','fp-dim','小区或波束已限量展示，完整内容请查看原始详情');
+        for (const g of info.groups || []) {
+          for (const v of g.logical_channels || []) add(panel,'div','',`LCID ${v.lcid} → DRB ${v.drb}`);
+          for (const c of g.scells || []) add(panel,'div','',`SCell #${c.index} · PCI ${c.pci ?? '未知'} · ARFCN ${c.arfcn ?? '未知'}`);
+          if (g.sync) add(panel,'div','fp-dim',`同步重配置 · T304 ${g.t304 || '未知'}，不等于切换完成`);
+        }
+        for (const b of info.bearers || []) add(panel,'div','',`DRB ${b.id} · PDU ${b.psi ?? '—'} · QFI 添加 ${(b.qfi_add || []).join(',') || '—'} / 释放 ${(b.qfi_release || []).join(',') || '—'}`);
+      }
     }
     if (count > 1) nav(add(box, 'div', 'fp-footer'), 'page', count);
     root.replaceChildren(box);

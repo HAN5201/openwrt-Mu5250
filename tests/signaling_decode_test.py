@@ -835,6 +835,104 @@ class SignalingDecodeTest(unittest.TestCase):
             self.assertEqual(meta['3']['network_events'][0]['at_us'],25)
             self.assertFalse(meta['2'])
 
+    def test_radio_list_size_guard_leaves_detail_unchanged(self):
+        radio = {'summary':'measurement', 'measurement':{'cells':[{'beams':['x'*1024]*3}]}}
+        response = {'ok':True,'metadata':{str(i):{'radio':radio} for i in range(2000)}}
+        wire = DECODER['_response_frame'](response)
+        out = json.loads(wire)
+        self.assertTrue(out['ok'])
+        self.assertLessEqual(len(wire),DECODER['MAX_RESPONSE'])
+        self.assertEqual(len(out['metadata']),2000)
+        self.assertTrue(out['metadata']['999']['radio']['compact'])
+        self.assertIn('measurement',radio)
+
+    def test_radio_config_real_uper_rules(self):
+        # Generated with pycrate; no device identities, locations or NAS bytes.
+        from pycrate_asn1dir import RRCNR, RRCLTE
+        for rat, pdu, raw, name, freq, event in (
+            ('NR', RRCNR.NR_RRC_Definitions.DL_DCCH_Message,
+             '022150000200012f0c000001204421300328010008', 'rrcReconfiguration', 620640, 'A3'),
+            ('LTE', RRCLTE.EUTRA_RRC_Definitions.DL_DCCH_Message,
+             '221015000000035250008405a83650000801', 'rrcConnectionReconfiguration', 1700, 'A5'),
+        ):
+            pdu.from_uper(bytes.fromhex(raw))
+            v = DECODER['json_value'](pdu())
+            info = DECODER['radio_summary'](v, rat, name)['config']
+            self.assertEqual(info['objects'][0]['arfcn'], freq)
+            self.assertEqual(info['links'], [{'id': 3, 'object_id': 1, 'report_id': 2}])
+            report = info['reports'][0]
+            self.assertEqual((report['event'], report['ttt_ms']), (event, 160))
+            if rat == 'NR':
+                self.assertEqual((report['hysteresis_db'], report['offset_db']), (1.0, 1.5))
+            else:
+                self.assertEqual([t['raw'] for t in report['thresholds']], [5, 20])
+
+    def test_radio_measurement_uper_quantization(self):
+        from pycrate_asn1dir import RRCNR
+        pdu = RRCNR.NR_RRC_Definitions.UL_DCCH_Message
+        serving = {'physCellId': 0, 'measResult': {
+            'cellResults': {'resultsSSB-Cell': {'rsrp': 57, 'rsrq': 20, 'sinr': 91}},
+            'rsIndexResults': {'resultsSSB-Indexes': [{'ssb-Index': 5, 'ssb-Results': {'rsrp': 52}}]}}}
+        neighbor = {'physCellId': 3, 'measResult': {'cellResults': {'resultsCSI-RS-Cell': {'sinr': 127}}}}
+        measurements = {'measId': 3, 'measResultServingMOList': [
+            {'servCellId': 0, 'measResultServingCell': serving}],
+            'measResultNeighCells': ('measResultListNR', [neighbor])}
+        pdu.set_val({'message': ('c1', ('measurementReport', {'criticalExtensions':
+                     ('measurementReport', {'measResults': measurements})}))})
+        pdu.from_uper(pdu.to_uper())
+        report = DECODER['radio_summary'](pdu(), 'NR', 'measurementReport')['measurement']
+        self.assertEqual(report['id'], 3)
+        src, dst = report['cells']
+        self.assertEqual((src['pci'], src['beams'][0]['index']), (0, 5))
+        self.assertEqual((src['rsrp'], src['rsrp_range']), (57, '[-100,-99) dBm'))
+        self.assertEqual(src['rsrq_range'], '[-33.5,-33) dB')
+        self.assertEqual((dst['ref'], dst['sinr_range']), ('CSI-RS', '>=40 dB'))
+        lte = {'measResults': {'measId': 1, 'measResultPCell': {'rsrpResult': 0, 'rsrqResult': 34}}}
+        cell = DECODER['radio_summary'](lte, 'LTE', 'measurementReport')['measurement']['cells'][0]
+        self.assertEqual((cell['rsrp_range'], cell['rsrq_range']), ('<-140 dBm', '>=-3 dB'))
+
+    def test_radio_group_bearers_and_opaque_blobs(self):
+        summary = DECODER['radio_summary']
+        value = {'radioBearerConfig': {'drb-ToAddModList': [{'drb-Identity': 2, 'cnAssociation': (
+            'sdap-Config', {'pdu-Session': 3, 'mappedQoS-FlowsToAdd': [6, 7]})}]},
+            'nonCriticalExtension': {'masterCellGroup': ('CellGroupConfig', {'cellGroupId': 0,
+                'spCellConfig': {'reconfigurationWithSync': {'spCellConfigCommon': {'physCellId': 123},
+                    'newUE-Identity': 3456, 't304': 'ms500'}, 'spCellConfigDedicated': {
+                    'firstActiveDownlinkBWP-Id': 0, 'uplinkConfig': {'uplinkBWP-ToAddModList': [{'bwp-Id': 2}]}}}})}}
+        radio = summary(value, 'NR', 'rrcReconfiguration')
+        self.assertEqual(radio['bearers'], [{'id': 2, 'psi': 3, 'qfi_add': [6, 7]}])
+        group = radio['groups'][0]
+        self.assertTrue(group['sync'])
+        self.assertEqual((group['pci'], group['dl_bwp'], group['ul_bwp_ids']), (123, 0, [2]))
+        self.assertNotIn('3456', json.dumps(radio))
+        self.assertEqual(summary({'secondaryCellGroup': {'hex': '0000'}}, 'NR', 'rrcReconfiguration'), {})
+        self.assertEqual(summary(value, 'NR', 'rrcReconfiguration (truncated)'), {})
+
+    def test_radio_link_window_local_delta_remove_and_release(self):
+        link = DECODER['link_radio']
+        config = {'config': {'objects': [{'id': 1, 'arfcn': 100, 'rat': 'NR'}],
+                             'reports': [{'id': 2, 'event': 'A3'}],
+                             'links': [{'id': 3, 'object_id': 1, 'report_id': 2}]}}
+        report = {'measurement': {'id': 3, 'cells': []}, 'summary': 'measId 3'}
+        rows = {i: dict(layer='RRC', capture_id='one', rat='NR') for i in range(1, 13)}
+        rows[2]['capture_id'] = 'two'
+        rows[3]['rat'] = 'LTE'
+        rows[12]['truncated'] = True
+        meta = {str(i): dict(decoded=True, rrc_name='measurementReport', radio=report) for i in rows}
+        for i, radio in [(1, config), (4, {'config': {'objects': [{'id': 1, 'arfcn': 200, 'rat': 'NR'}]}}),
+                         (6, {'config': {'remove_reports': [2]}}), (7, {'config': {'reports': [{'id': 2, 'event': 'A4'}]}}),
+                         (9, config)]:
+            meta[str(i)] = dict(decoded=True, rrc_name='rrcReconfiguration', radio=radio)
+        meta['10'] = dict(decoded=True, rrc_name='rrcRelease')
+        link(rows, meta)
+        self.assertNotIn('match', report)
+        self.assertEqual(meta['5']['radio']['match'], {'object_id': 1, 'report_id': 2, 'event': 'A3',
+                         'link_seq': 1, 'object_seq': 4, 'report_seq': 1, 'rat': 'NR', 'arfcn': 200})
+        for i in (2, 3, 8, 11, 12):
+            self.assertNotIn('match', meta[str(i)]['radio'])
+        link({5: rows[5]}, meta)
+        self.assertNotIn('match', meta['5']['radio'])
+
     def test_clock_domain_and_discontinuity(self):
         clocks = DECODER['CaptureClocks']()
         def row(t, tick, **kwargs):

@@ -687,6 +687,379 @@ def _nas_summary(detail, rat, payload):
     return out
 
 
+def _radio_choice(encoded):
+    if isinstance(encoded, dict):
+        return encoded.get('choice'), encoded.get('value')
+    return None, None
+
+
+def _radio_fields(src, fields):
+    return {dest: src[k] for k, dest in fields.items() if type(src.get(k)) in (int, bool, str)}
+
+
+def _radio_report_rule(rule):
+    _, report = _radio_choice(rule.get('reportConfig'))
+    out = {'id': rule['reportConfigId']}
+    if not isinstance(report, dict):
+        return out
+    trigger, body = _radio_choice(report.get('reportType') or report.get('triggerType'))
+    if not isinstance(body, dict):
+        return out
+    if trigger in ('periodical', 'periodic'):
+        out['event'] = 'periodical'
+    event, params = _radio_choice(body.get('eventId'))
+    if not isinstance(params, dict):
+        return out
+    m = re.fullmatch(r'event([AB][1-6])(?:-r\d+)?', event or '')
+    if not m:
+        return out
+    out['event'] = m[1]
+    # NR puts these in the event choice, LTE in its parent SEQUENCE.
+    ttt = params.get('timeToTrigger', body.get('timeToTrigger'))
+    hyst = params.get('hysteresis', body.get('hysteresis'))
+    if isinstance(ttt, str) and re.fullmatch('ms[0-9]{1,5}', ttt):
+        out['ttt_ms'] = int(ttt[2:])
+    if type(hyst) is int:
+        out['hysteresis_db'] = hyst / 2
+    for key, v in params.items():
+        if '-Threshold' not in key and '-Offset' not in key:
+            continue
+        label, raw = _radio_choice(v)
+        if type(v) is int:
+            raw = v
+        if type(raw) is not int:
+            continue
+        if '-Offset' in key:
+            out['offset_db'] = raw / 2
+            if label:
+                out['offset_quantity'] = label
+        else:
+            # Configuration thresholds are not measurement result bins.
+            out.setdefault('thresholds', []).append({'field': key, 'quantity': label, 'raw': raw})
+    return out
+
+
+def _radio_config(cfg):
+    out = {}
+    for field, label in (('measObject', 'objects'), ('reportConfig', 'reports'), ('measId', 'links')):
+        removed = cfg.get(field + 'ToRemoveList')
+        if removed:
+            out['remove_' + label] = list(removed)
+        for row in cfg.get(field + 'ToAddModList', []):
+            if label == 'objects':
+                kind, obj = _radio_choice(row.get('measObject'))
+                item = {'id': row['measObjectId']}
+                if kind in ('measObjectNR', 'measObjectNR-r15', 'measObjectEUTRA'):
+                    item['rat'] = 'LTE' if kind == 'measObjectEUTRA' else 'NR'
+                    item.update(_radio_fields(obj, {'ssbFrequency':'arfcn', 'carrierFreq':'arfcn',
+                                                     'carrierFreq-r15':'arfcn', 'carrierFreq-r13':'arfcn',
+                                                     'refFreqCSI-RS':'csi_arfcn', 'ssbSubcarrierSpacing':'scs'}))
+            elif label == 'reports':
+                item = _radio_report_rule(row)
+            else:
+                item = {'id': row['measId'], 'object_id': row['measObjectId'], 'report_id': row['reportConfigId']}
+            out.setdefault(label, []).append(item)
+    return out
+
+
+def _radio_quantities(values, rat):
+    # TS 38.133 / 36.133: indices represent intervals. Do not treat a
+    # saturation bin or an event configuration threshold as a point sample.
+    if rat == 'NR':
+        bins = {'rsrp': (-156, 1, 127), 'rsrq': (-43, .5, 127), 'sinr': (-23, .5, 127)}
+    else:
+        bins = {'rsrp': (-140, 1, 97), 'rsrq': (-19.5, .5, 34), 'sinr': (-23, .5, 127)}
+    out = {}
+    for key, raw in values.items():
+        metric = {'rsrpResult':'rsrp', 'rsrqResult':'rsrq', 'rs-sinr-Result-r13':'sinr',
+                  'rsrpResult-r15':'rsrp', 'rsrqResult-r15':'rsrq', 'rs-sinr-Result-r15':'sinr'}.get(key, key)
+        if metric not in bins or type(raw) is not int:
+            continue
+        low, step, last = bins[metric]
+        if not 0 <= raw <= last:
+            continue
+        start = low + (raw - 1) * step
+        unit = ' dBm' if metric == 'rsrp' else ' dB'
+        bound = '<%g' % low if not raw else '>=%g' % start if raw == last else '[%g,%g)' % (start, start + step)
+        out[metric] = raw
+        out[metric + '_range'] = bound + unit
+    return out
+
+
+def _radio_measurements(results, rat):
+    cells = []
+    out = {'id': results.get('measId-v1250', results['measId']), 'cells': cells}
+
+    def append_cell(role, tech, ref, pci, quantity, beams=(), serving=None):
+        if len(cells) >= 12:
+            out['partial'] = True
+            return
+        x = {'role': role, 'rat': tech, 'ref': ref}
+        if type(pci) is int:
+            x['pci'] = pci
+        if serving is not None:
+            x['serv_cell_id'] = serving
+        x.update(_radio_quantities(quantity, tech))
+        if beams:
+            x['beams'] = []
+            for beam in beams[:4]:
+                b = _radio_fields(beam, {'ssb-Index':'index', 'csi-RS-Index':'index', 'ssb-Index-r15':'index'})
+                b.update(_radio_quantities(beam.get('ssb-Results') or beam.get('csi-RS-Results')
+                                            or beam.get('measResultSSB-Index-r15') or {}, tech))
+                x['beams'].append(b)
+            if len(beams) > 4:
+                x['omitted_beams'] = len(beams) - 4
+                out['partial'] = True
+        cells.append(x)
+
+    def nr(role, cell, serving=None):
+        detail = cell['measResult']
+        for ref in ('SSB', 'CSI-RS'):
+            q = detail.get('cellResults', {}).get('results' + ref + '-Cell')
+            beams = detail.get('rsIndexResults', {}).get('results' + ref + '-Indexes')
+            if q is not None or beams:
+                append_cell(role, 'NR', ref, cell.get('physCellId'), q or {}, beams, serving)
+
+    if rat == 'NR':
+        for row in results.get('measResultServingMOList', []):
+            nr('serving', row['measResultServingCell'], row.get('servCellId'))
+            if 'measResultBestNeighCell' in row:
+                nr('best', row['measResultBestNeighCell'], row.get('servCellId'))
+    elif 'measResultPCell' in results:
+        append_cell('serving', 'LTE', 'CRS', None, results['measResultPCell'])
+    kind, items = _radio_choice(results.get('measResultNeighCells'))
+    for cell in items or []:
+        if kind == 'measResultListNR':
+            nr('neighbor', cell)
+        elif kind == 'measResultListEUTRA':
+            append_cell('neighbor', 'LTE', 'CRS', cell.get('physCellId', cell.get('eutra-PhysCellId')), cell['measResult'])
+        elif kind == 'measResultNeighCellListNR-r15':
+            append_cell('neighbor', 'NR', 'SSB', cell.get('pci-r15'), cell.get('measResultCell-r15', {}),
+                        cell.get('measResultRS-IndexList-r15', []))
+    return out
+
+
+def _radio_cell_info(common, dedicated):
+    x = _radio_fields(common, {'physCellId':'pci'})
+    dl = common.get('downlinkConfigCommon', {}).get('frequencyInfoDL', {})
+    x.update(_radio_fields(dl, {'absoluteFrequencySSB':'arfcn', 'absoluteFrequencyPointA':'point_a'}))
+    x.update(_radio_fields(dedicated, {'firstActiveDownlinkBWP-Id':'dl_bwp', 'defaultDownlinkBWP-Id':'default_dl_bwp'}))
+    uplink = dedicated.get('uplinkConfig', {})
+    x.update(_radio_fields(uplink, {'firstActiveUplinkBWP-Id':'ul_bwp'}))
+    for config, key, label in ((dedicated, 'downlinkBWP', 'dl'), (uplink, 'uplinkBWP', 'ul')):
+        if config.get(key + '-ToAddModList'):
+            x[label + '_bwp_ids'] = [v['bwp-Id'] for v in config[key + '-ToAddModList']]
+        if config.get(key + '-ToReleaseList'):
+            x[label + '_bwp_release'] = list(config[key + '-ToReleaseList'])
+    return x
+
+
+def _radio_group(g):
+    sp = g.get('spCellConfig', {})
+    sync = sp.get('reconfigurationWithSync', {})
+    x = _radio_cell_info(sync.get('spCellConfigCommon', {}), sp.get('spCellConfigDedicated', {}))
+    x['group_id'] = g['cellGroupId']
+    if sync:
+        x['sync'] = True
+        x.update(_radio_fields(sync, {'t304':'t304'}))
+    for row in g.get('sCellToAddModList', []):
+        c = _radio_cell_info(row.get('sCellConfigCommon', {}), row.get('sCellConfigDedicated', {}))
+        c['index'] = row['sCellIndex']
+        x.setdefault('scells', []).append(c)
+    if g.get('sCellToReleaseList'):
+        x['release_scells'] = list(g['sCellToReleaseList'])
+    for row in g.get('rlc-BearerToAddModList', []):
+        kind, ident = _radio_choice(row.get('servedRadioBearer'))
+        if kind == 'drb-Identity':
+            x.setdefault('logical_channels', []).append({'lcid': row['logicalChannelIdentity'], 'drb': ident})
+    return x
+
+
+def _radio_label(data):
+    parts = []
+    cfg = data.get('config') or {}
+    if cfg:
+        parts.append('测量配置：对象 %d / 规则 %d / 映射 %d' % tuple(len(cfg.get(k, ())) for k in ('objects', 'reports', 'links')))
+        removed = sum(len(cfg.get('remove_' + k, ())) for k in ('objects', 'reports', 'links'))
+        if removed:
+            parts.append('删除 %d' % removed)
+        labels = sorted({v['event'] for v in cfg.get('reports', ()) if v.get('event')})
+        parts.extend(labels)
+    if data.get('bearers'):
+        parts.append('DRB ' + ','.join(str(b['id']) for b in data['bearers']))
+        for b in data['bearers'][:2]:
+            if 'psi' in b:
+                parts.append('DRB %d → PDU %d' % (b['id'], b['psi']) +
+                             (' QFI ' + ','.join(map(str, b['qfi_add'][:6])) if b.get('qfi_add') else ''))
+    if data.get('release_drb'):
+        parts.append('释放 DRB ' + ','.join(map(str, data['release_drb'])))
+    for g in data.get('groups', ()):
+        if g.get('sync'):
+            parts.append('同步重配置')
+        if g.get('group_id') is not None:
+            parts.append('CellGroup %s' % g['group_id'])
+        for key, label in [('pci','PCI'), ('arfcn','ARFCN'), ('dl_bwp','DL BWP'), ('ul_bwp','UL BWP')]:
+            if key in g:
+                parts.append('%s %s' % (label, g[key]))
+        for key, label in [('dl_bwp_ids','DL BWP 配置'), ('ul_bwp_ids','UL BWP 配置')]:
+            if key in g:
+                parts.append(label + ' ' + ','.join(map(str, g[key])))
+        if g.get('scells'):
+            parts.append('SCell 配置 %d' % len(g['scells']))
+    if data.get('measurement'):
+        m = data['measurement']
+        parts.append('measId %d' % m['id'])
+        link = data.get('match', {})
+        if link:
+            parts.append('按配置关联 #%d' % link['link_seq'])
+            if link.get('event'):
+                parts.append(link['event'])
+            if 'ttt_ms' in link:
+                parts.append('TTT %d ms' % link['ttt_ms'])
+            if 'arfcn' in link:
+                parts.append('ARFCN %d' % link['arfcn'])
+        for c in m['cells'][:2]:
+            parts.append('%s %s%s%s' % ({'serving':'服务', 'neighbor':'邻区', 'best':'最佳邻区'}[c['role']],
+                         c['ref'], ' PCI %s' % c['pci'] if 'pci' in c else '',
+                         ' RSRP ' + c['rsrp_range'] if 'rsrp_range' in c else ''))
+    if data.get('reset'):
+        parts.append('重置测量上下文')
+    return ' · '.join(parts)
+
+
+def radio_summary(value, rat, name):
+    """Extract whitelisted fields from decoded ASN.1 only. No byte searching.
+
+    pycrate resolves OCTET STRING (CONTAINING CellGroupConfig) into a named
+    choice. Unresolved blobs, NAS, security keys and subscriber IDs stay out.
+    """
+    if rat not in ('NR', 'LTE') or not name:
+        return {}
+    msg = name.lower().split(' / ')[0].split('-r')[0].replace('_', '')
+    if msg not in ('rrcreconfiguration','rrcconnectionreconfiguration','measurementreport',
+                   'rrcsetup','rrcconnectionsetup','cellgroupconfig','radiobearerconfig'):
+        return {}
+    try:
+        if not isinstance(value, dict):
+            return {}
+        node = value if isinstance(value.get('message'), dict) else json_value(value)
+        if 'message' in node:
+            node = node['message']
+        for _ in range(6):
+            if 'choice' in node:
+                node = node['value']
+            elif 'criticalExtensions' in node:
+                node = node['criticalExtensions']
+            else:
+                break
+        data = {}
+        for _ in range(24):
+            if not isinstance(node, dict):
+                break
+            if 'fullConfig' in node or 'fullConfig-r9' in node:
+                data['reset'] = True
+            if 'measConfig' in node:
+                cfg = _radio_config(node['measConfig'])
+                if cfg:
+                    data['config'] = cfg
+            if 'measResults' in node:
+                data['measurement'] = _radio_measurements(node['measResults'], rat)
+            bearer = node.get('radioBearerConfig') or node.get('radioResourceConfigDedicated') or node
+            for row in bearer.get('drb-ToAddModList', []):
+                b = _radio_fields(row, {'drb-Identity':'id','eps-BearerIdentity':'ebi','logicalChannelIdentity':'lcid'})
+                kind, cn = _radio_choice(row.get('cnAssociation'))
+                if kind == 'sdap-Config':
+                    b.update(_radio_fields(cn, {'pdu-Session':'psi','defaultDRB':'default'}))
+                    for k, label in (('mappedQoS-FlowsToAdd','qfi_add'),('mappedQoS-FlowsToRelease','qfi_release')):
+                        if k in cn:
+                            b[label] = list(cn[k])
+                elif kind == 'eps-BearerIdentity':
+                    b['ebi'] = cn
+                data.setdefault('bearers', []).append(b)
+            if 'drb-ToReleaseList' in bearer:
+                data['release_drb'] = list(bearer['drb-ToReleaseList'])
+            if 'cellGroupId' in node:
+                data.setdefault('groups', []).append(_radio_group(node))
+            for k in ('masterCellGroup','secondaryCellGroup'):
+                kind, group = _radio_choice(node.get(k))
+                if kind == 'CellGroupConfig' and isinstance(group, dict):
+                    data.setdefault('groups', []).append(_radio_group(group))
+            if 'mobilityControlInfo' in node:
+                mobility = node['mobilityControlInfo']
+                g = _radio_fields(mobility, {'targetPhysCellId':'pci', 't304':'t304'})
+                g.update(_radio_fields(mobility.get('carrierFreq', {}), {'dl-CarrierFreq':'arfcn'}))
+                data.setdefault('groups', []).append(dict(g, sync=True))
+            if 'sCellToAddModList-r10' in node:
+                scells = []
+                for cell in node['sCellToAddModList-r10']:
+                    c = _radio_fields(cell.get('cellIdentification-r10', {}), {'physCellId-r10':'pci', 'dl-CarrierFreq-r10':'arfcn'})
+                    c['index'] = cell['sCellIndex-r10']
+                    scells.append(c)
+                data.setdefault('groups', []).append({'scells':scells})
+            node = node.get('nonCriticalExtension')
+        if data:
+            data['summary'] = _radio_label(data)
+        return data
+    except (TypeError, AttributeError, KeyError, ValueError, RecursionError):
+        return {}
+
+
+def link_radio(records, metadata):
+    """Resolve observed configuration deltas in sequence order, window-local.
+    Only a complete ID -> object + rule is linked. This is not proof that the
+    network accepted the configuration or the UE met a threshold.
+    """
+    states = {}
+    for seq in sorted(records):
+        r, meta = records[seq], metadata.get(str(seq), {})
+        key = (r.get('capture_id'), r.get('rat'))
+        if not key[0] or key[1] not in ('NR','LTE') or r.get('layer') != 'RRC':
+            continue
+        name = str(meta.get('rrc_name') or meta.get('rrc_prefix_type') or r.get('name') or '').lower().split(' / ')[0]
+        info = meta.get('radio') or {}
+        if (r.get('truncated') or r.get('incomplete_segments') or r.get('diag_observed') or
+                r.get('opaque') or meta.get('decoded') is not True):
+            # A missing downlink DCCH PDU could have replaced the mapping.
+            if 'reconfig' in name or r.get('channel') == 'DL_DCCH':
+                states.pop(key, None)
+            continue
+        if (name in ('rrcrelease','rrcconnectionrelease','rrcsetup','rrcconnectionsetup',
+                     'rrcreestablishment','rrcconnectionreestablishment','rrcresume','rrcconnectionresume')
+                or info.get('reset')):
+            states.pop(key, None)
+        if not info:
+            continue
+        state = states.setdefault(key, {'objects':{}, 'reports':{}, 'links':{}})
+        cfg = info.get('config', {})
+        if cfg and r.get('direction') != 'uplink':
+            for field in ('objects','reports','links'):
+                for ident in cfg.get('remove_' + field, ()):
+                    state[field].pop(ident, None)
+                    # References to removed rules/objects must not resurrect
+                    # just because the network reuses the same numeric ID.
+                    if field != 'links':
+                        ref = 'object_id' if field == 'objects' else 'report_id'
+                        state['links'] = {k:v for k,v in state['links'].items() if v[0][ref] != ident}
+                for row in cfg.get(field, ()):
+                    state[field][row['id']] = row, seq
+        if 'measurement' not in info or r.get('direction') == 'downlink':
+            continue
+        radio = meta['radio'] = dict(info)
+        radio.pop('match', None)
+        link, ls = state['links'].get(radio['measurement']['id'], (None, None))
+        if link:
+            obj, osq = state['objects'].get(link['object_id'], (None, None))
+            rule, rs = state['reports'].get(link['report_id'], (None, None))
+            if obj and rule and obj.get('rat') and max(ls, osq, rs) < seq:
+                match = {k:v for k,v in rule.items() if k != 'id'}
+                match.update(object_id=link['object_id'], report_id=link['report_id'],
+                             link_seq=ls, object_seq=osq, report_seq=rs, rat=obj['rat'])
+                if 'arfcn' in obj:
+                    match['arfcn'] = obj['arfcn']
+                radio['match'] = match
+        radio['summary'] = _radio_label(radio)
+
+
 def decode_rrc(record):
     if record.get("incomplete_segments"):
         missing = int(record.get("missing_mask") or 0)
@@ -778,6 +1151,9 @@ def decode_rrc(record):
             if name:
                 result["name"] = name
                 result['rrc_name'] = name
+                radio = radio_summary(result['value'], rat, name)
+                if radio:
+                    result['radio'] = radio
             tx = _rrc_tx(value)
             if tx is not None:
                 result['rrc_tx'] = tx
@@ -1375,6 +1751,7 @@ def _link_observations(records, metadata):
     decoded plain NAS with a known direction. No global time, sequence or
     body is manufactured for a header. Reject ambiguous and many-to-one links.
     """
+    link_radio(records, metadata)
     heads, children = {}, []
     for seq, r in records.items():
         item = metadata.get(str(seq))
@@ -1487,7 +1864,7 @@ class CaptureIndex:
                 record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
             self.entries[seq] = (start, len(line), key, eligible)
             # Store only scalar evidence, never full raw or decoded bodies.
-            meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed',
+            meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed','channel','name',
                     'diag_item_len','dropped_in_zlog','truncated','incomplete_segments','diag_ambiguous',
                     'recv_mono_us','recv_mono_ms','source','opaque') if k in record}
             self.signals[seq] = (meta, self.clocks.observe(record))
@@ -1725,7 +2102,7 @@ def _n1_key(raw, detail):
 def _flow_cache(record, detail):
     # Content-only fields: never store a capture ID, sequence or a pairing
     # in the shared decoder cache. Fingerprints stay inside the worker.
-    fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type',
+    fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'radio',
                                      'outer_name', 'inner_name') if detail.get(k) is not None}
     if record.get('layer') == 'RRC' and detail.get('embedded_nas'):
         fields['embedded_nas'] = detail['embedded_nas']
@@ -2069,10 +2446,10 @@ def _detail_evidence(record, detail):
             entry = CAPTURE_INDEX.signals.get(seq)
             if entry and entry[0].get('capture_id') == record['capture_id']:
                 out.update(entry[1])
-        if record.get('diag_observed') or detail.get('embedded_nas') or record.get('layer') == 'NAS':
+        if record.get('diag_observed') or detail.get('embedded_nas') or detail.get('radio') or record.get('layer') == 'NAS':
             meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
             if meta.get('capture_id') == record['capture_id']:
-                for k in ('parent_seq', 'inner_seq', 'embedded_nas', 'candidate_parent_seq',
+                for k in ('parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
                           'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
                     if k in meta:
                         out[k] = meta[k]
@@ -2161,6 +2538,23 @@ def client_main():
         return 1
 
 
+def _response_frame(response):
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+    wire = encode(response)
+    if len(wire) > MAX_RESPONSE and 'metadata' in response:
+        # Long windows may carry thousands of per-beam arrays. Compact the
+        # list only; retain full evidence in the detail API and JSONL.
+        for item in response['metadata'].values():
+            radio = item.get('radio')
+            if radio:
+                item['radio'] = {'summary':radio['summary'], 'compact':True}
+        wire = encode(response)
+    if len(wire) > MAX_RESPONSE:
+        return b'{"ok":false,"error":"response_too_large"}\n'
+    return wire
+
+
 def serve_client(conn, lane, slots):
     try:
         with conn:
@@ -2171,9 +2565,7 @@ def serve_client(conn, lane, slots):
                 response = {'ok': False, 'error': '%s: %s' % (type(exc).__name__, exc)}
             with STATE_LOCK:
                 update_worker_state(requests=WORKER_STATE['requests'] + 1, last_request_ts=int(time.time()))
-            wire = json.dumps(response, ensure_ascii=False).encode('utf-8') + b'\n'
-            if len(wire) > MAX_RESPONSE:
-                wire = b'{"ok":false,"error":"response_too_large"}\n'
+            wire = _response_frame(response)
             conn.settimeout(2)
             conn.sendall(wire)
     except OSError:
@@ -2397,7 +2789,7 @@ def export_decoded_jsonl(path, out_stream):
         out = dict(record)
         out['schema_version'] = 3
         out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
-        for stale in ('network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+        for stale in ('radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
                       'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
                       'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
                       'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
@@ -2416,7 +2808,7 @@ def export_decoded_jsonl(path, out_stream):
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
-            'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
+            'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
             'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
             'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
             'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
@@ -2534,6 +2926,8 @@ def _format_pcapng_comment(record, detail):
     name = det.get('name') or record.get('name')
     if name:
         parts.append(str(name))
+    if det.get('radio', {}).get('summary'):
+        parts.append(det['radio']['summary'])
     for event in det.get('network_events', []):
         parts.append('status-observation=' + json.dumps(event, separators=(',', ':')))
     parts.append('source=' + str(record.get('source') or 'zlog'))
