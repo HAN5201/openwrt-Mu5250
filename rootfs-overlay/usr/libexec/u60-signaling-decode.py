@@ -3248,7 +3248,11 @@ def export_pcapng(path, out_bin_stream):
             ts = wall + e['at_us'] - mono
             if 0 <= ts < 2**64:
                 events.append((e['at_us'],ts,r.get('seq'),e))
-    events.sort(key=lambda v:v[0], reverse=True)
+    # The stack below pops from the end. Sort ascending first, then reverse
+    # the entire stack so ties retain the JSONL/worker order (e.g. baseline
+    # and the first independent NAS snapshot share the same microsecond).
+    events.sort(key=lambda v:v[0])
+    events.reverse()
     if events:
         opts = (_pcapng_opt(2, b'u60-network-state') + _pcapng_opt(9, b'\x06') +
                 _pcapng_opt(3, b'Host status observations only, NOT OTA; wall time estimated via anchor') + b'\x00'*4)

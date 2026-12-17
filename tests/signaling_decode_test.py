@@ -1082,6 +1082,20 @@ class SignalingDecodeTest(unittest.TestCase):
             pos+=size
         self.assertEqual(kinds,[0x0a0d0d0a,1,1,6]);self.assertEqual(raw.count(b'status-observation='),1)
 
+    def test_network_epb_preserves_equal_time_order(self):
+        export = DECODER['export_pcapng']
+        events = [dict(at_us=80000,source='state_sample',baseline=True),
+                  dict(at_us=80000,source='nas_snapshot',registration='registered'),
+                  dict(at_us=80001,source='wds_indication',status='disconnected')]
+        pair = (dict(seq=1,diag_observed=True,recv_mono_us=92500,ts_us=1700000000000000),
+                {'network_events':events})
+        out = io.BytesIO()
+        with patch.dict(export.__globals__, _load_records_and_details=lambda *a,**k:[pair]):
+            self.assertEqual(export(__file__,out),3)
+        raw = out.getvalue()
+        positions = [raw.index(e['source'].encode()) for e in events]
+        self.assertEqual(positions,sorted(positions))
+
     def test_offline_header_events_survive_json_and_pcapng_reexport(self):
         event = dict(source='wds_indication',at_us=80000,family=6,status='disconnected',verbose_type=2,verbose_code=219)
         q = dict(capture_id='saved', seq=25,log_id='B821',layer='RRC',rat='NR',diag_observed=True,
