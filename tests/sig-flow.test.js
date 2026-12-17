@@ -95,4 +95,13 @@ assert.match(model.network[0].label,/搜索中.*已分离/);
 assert.match(model.network[1].label,/低功耗或关机/);
 assert.match(evidence({...a,bearer_chain:[edge]}),/PDU 2 → QFI 1 → DRB 2 → LCID 5/);
 assert.equal(model.events[0].chain[0].lcid,5);
+const ctxA={index:1,pci:0,arfcn:620000,plmn:'46011'};
+const ctxB={index:2,pci:1,arfcn:500000,plmn:'46000'};
+const multi=buildFlow([{...a,radio_context:ctxB},{...b,radio_context:ctxA},{...c,radio_context:ctxB},
+  r(5,'dlInformationTransfer','downlink',{radio_context:ctxB,embedded_nas:[{name:'Registration reject',protocol:'5GMM',cause_code:27,decoded:true}]}),
+  {...accept,seq:6,radio_context:ctxA}]);
+assert(!multi.procedures.some(p=>p.status==='complete'));
+assert.deepEqual(multi.procedures.find(p=>p.status==='rejected').refs,[4,5]);
+assert.equal(multi.procedures.find(p=>p.status==='rejected').cell.plmn,'46000');
+assert.match(evidence({...a,radio_context:ctxA}),/C1 · 46011 · PCI 0/);
 console.log('Signal flow tests passed');

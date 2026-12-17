@@ -19,6 +19,39 @@ DECODER = runpy.run_path(str(ROOT / "libexec/u60-signaling-decode.py"))
 
 
 class SignalingDecodeTest(unittest.TestCase):
+    def test_nr_log_context_is_scoped_and_no_identity_in_metadata(self):
+        ctx = DECODER['CaptureClocks']()
+        def make(net, nci, **kwargs):
+            raw = bytearray(47)
+            struct.pack_into('<HH',raw,0,47,0xb821)
+            struct.pack_into('<I',raw,12,26)
+            struct.pack_into('<HQI',raw,19,0,(net << 36) | nci,420000)
+            r = dict(version=26,rat='NR',log_id='B821',pci=0,arfcn=420000,raw_hex=raw.hex(),capture_id='test')
+            return ctx.observe(dict(r, **kwargs)).get('radio_context')
+        self.assertEqual(make(0x64f011,123456),dict(index=1,plmn='46011',pci=0,arfcn=420000,source='b821_v26'))
+        self.assertEqual(make(0x64f011,123457)['index'],2)
+        self.assertEqual(make(0x64f000,123456)['plmn'],'46000')
+        self.assertEqual(make(0x64f011,123457,capture_id='next')['index'],1)
+        self.assertEqual(make(0x64f011,123456)['index'],1)
+        for alt in ({'opaque':True},{'version':28},{'pci':5},{'raw_hex':'zz'}):
+            self.assertIsNone(make(0x64f011,1,**alt))
+        self.assertIsNone(make(0xffffff,123456))
+
+    def test_nr_periodic_report_never_links_another_cell(self):
+        rr=DECODER['_radio_report_rule']({'reportConfigId':4,'reportConfig':{'choice':'reportConfigNR',
+            'value':{'reportType':{'choice':'periodical','value':{'reportInterval':'ms5120','reportAmount':'r16'}}}}})
+        self.assertEqual(rr['interval_ms'],5120)
+        rows={i:dict(rat='NR',layer='RRC',capture_id='x',recv_mono_us=5120000*i) for i in range(1,5)}
+        meta={str(i):dict(decoded=True,radio_context={'index':2 if i==2 else 1},
+                          radio={'measurement':{'id':64,'cells':[]}}) for i in rows}
+        meta['1']['radio']={'config':{'objects':[{'id':1,'rat':'NR'}],'reports':[rr],
+                                     'links':[{'id':64,'object_id':1,'report_id':4}]}}
+        DECODER['link_radio'](rows,meta)
+        self.assertNotIn('match',meta['2']['radio'])
+        self.assertNotIn('previous_seq',meta['3']['radio']['match'])
+        self.assertEqual(meta['4']['radio']['match']['previous_seq'],3)
+        self.assertEqual(meta['4']['radio']['match']['interval_delta_us'],0)
+
     def test_flow_hierarchy_and_unique_byte_links(self):
         from pycrate_asn1dir import RRCNR
         pdu = RRCNR.NR_RRC_Definitions.UL_DCCH_Message

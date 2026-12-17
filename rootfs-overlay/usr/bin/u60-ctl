@@ -1394,7 +1394,7 @@ if (cmd == 'signaling') {
 					if (named.names && named.names[key]) r.name = named.names[key];
 					if (named.directions && named.directions[key]) r.direction = named.directions[key];
 					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms',
-					                   'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_name', 'candidate_child_index', 'observation_link',
+					                   'radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_name', 'candidate_child_index', 'observation_link',
 					                   'clock_domain', 'clock_epoch', 'clock_status', 'clock_spread_us', 'modem_relative_us', 'modem_est_mono_us', 'qxdm_backstep',
 					                   'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label', 'paired_plain_nas',
 					                   'decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'embedded_nas', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name'])

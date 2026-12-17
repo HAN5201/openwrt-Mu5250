@@ -695,13 +695,22 @@ def link_bearers(records, metadata):
     Reconfiguration describes commanded edges, not successful activation.
     Each edge retains its own record number; an absent identifier is unknown.
     """
-    states = {}
+    states, contexts = {}, {}
+    for seq, r in records.items():
+        cell = metadata.get(str(seq), {}).get('radio_context')
+        if cell:
+            contexts.setdefault(r.get('capture_id'), set()).add(cell['index'])
     for seq in sorted(records):
         r, m = records[seq], metadata.get(str(seq))
         cid = r.get('capture_id')
         if not m or not cid or r.get('rat') != 'NR':
             continue
         m.pop('bearer_chain', None)
+        # In a mixed-cell window do not attach unscoped NAS to whichever
+        # cell arrived last. Only an exact copy inherits its parent context.
+        if len(contexts.get(cid, ())) > 1:
+            context = m.get('radio_context') or metadata.get(str(m.get('parent_seq')), {}).get('radio_context')
+            cid = (cid, context.get('index') if context else None)
         name = (m.get('rrc_name') or m.get('outer_name') or m.get('name') or r.get('name') or '').lower()
         radio = m.get('radio') or {}
         if name in ('rrcsetup','rrcreestablishment','rrcrelease','rrcresume') or radio.get('reset'):
@@ -822,6 +831,11 @@ def _radio_report_rule(rule):
         return out
     if trigger in ('periodical', 'periodic'):
         out['event'] = 'periodical'
+    interval = re.fullmatch(r'(ms|min)(\d+)', str(body.get('reportInterval', '')))
+    if interval:
+        out['interval_ms'] = int(interval[2]) * (60000 if interval[1] == 'min' else 1)
+    if re.fullmatch(r'r\d+|infinity', str(body.get('reportAmount', ''))):
+        out['amount'] = body['reportAmount']
     event, params = _radio_choice(body.get('eventId'))
     if not isinstance(params, dict):
         return out
@@ -1035,6 +1049,8 @@ def _radio_label(data):
                 parts.append(link['event'])
             if 'ttt_ms' in link:
                 parts.append('TTT %d ms' % link['ttt_ms'])
+            if link.get('event') == 'periodical' and link.get('interval_ms'):
+                parts.append('周期 %d ms' % link['interval_ms'])
             if 'arfcn' in link:
                 parts.append('ARFCN %d' % link['arfcn'])
         for c in m['cells'][:2]:
@@ -1128,10 +1144,10 @@ def link_radio(records, metadata):
     Only a complete ID -> object + rule is linked. This is not proof that the
     network accepted the configuration or the UE met a threshold.
     """
-    states = {}
+    states, previous = {}, {}
     for seq in sorted(records):
         r, meta = records[seq], metadata.get(str(seq), {})
-        key = (r.get('capture_id'), r.get('rat'))
+        key = (r.get('capture_id'), r.get('rat'), (meta.get('radio_context') or {}).get('index'))
         if not key[0] or key[1] not in ('NR','LTE') or r.get('layer') != 'RRC':
             continue
         name = str(meta.get('rrc_name') or meta.get('rrc_prefix_type') or r.get('name') or '').lower().split(' / ')[0]
@@ -1176,6 +1192,15 @@ def link_radio(records, metadata):
                 if 'arfcn' in obj:
                     match['arfcn'] = obj['arfcn']
                 radio['match'] = match
+                if match.get('event') == 'periodical' and match.get('interval_ms'):
+                    clock_key = (key, link['object_id'], link['report_id'], ls, osq, rs)
+                    stamp = _host_us(r)
+                    before = previous.get(clock_key)
+                    if stamp is not None and before and stamp > before[0]:
+                        match.update(previous_seq=before[1], observed_gap_us=stamp-before[0],
+                                     interval_delta_us=stamp-before[0]-match['interval_ms']*1000)
+                    if stamp is not None:
+                        previous[clock_key] = (stamp, seq)
         radio['summary'] = _radio_label(radio)
 
 
@@ -1886,6 +1911,33 @@ def _host_us(record, stem='recv_mono'):
     return ms * 1000 if type(ms) is int and ms >= 0 else None
 
 
+def _nr_cell_context(r, cells):
+    """MU5250 B821 v26: context from the log header, not the active SIM.
+    The upper 24 bits in the observed 60-bit field carry PLMN BCD. Keep
+    the full field private; use a capture-local ordinal to distinguish reuse.
+    """
+    if (r.get('rat') != 'NR' or r.get('log_id') != 'B821' or r.get('version') != 26
+            or not r.get('capture_id') or r.get('opaque') or r.get('diag_observed')):
+        return None
+    try:
+        hdr = bytes.fromhex(r.get('raw_hex', '')[:94])
+        if len(hdr) != 47 or hdr[2:4] != b'\x21\xb8' or hdr[12:16] != b'\x1a\0\0\0':
+            return None
+        pci, packed, freq = struct.unpack_from('<HQI', hdr, 19)
+        if (pci > 1007 or not 0 < freq <= 3279165 or not 0 < packed < 1 << 60
+                or r.get('pci') != pci or r.get('arfcn') != freq):
+            return None
+        digits = '%06x' % (packed >> 36)
+        plmn = digits[1]+digits[0]+digits[3]+digits[5]+digits[4]+('' if digits[2]=='f' else digits[2])
+        if not plmn.isdigit() or plmn.startswith('000'):
+            return None
+        mapping = cells.setdefault(r['capture_id'], {})
+        index = mapping.setdefault((packed, pci, freq), len(mapping)+1)
+        return dict(index=index, plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
+    except (TypeError, ValueError):
+        return None
+
+
 class CaptureClocks:
     """Validate the candidate 1.25 ms coarse QXDM tick, never assume a UTC epoch.
 
@@ -1894,11 +1946,15 @@ class CaptureClocks:
     """
     def __init__(self):
         self.domains = {}
+        self.cells = {}
 
     def observe(self, r):
         host = _host_us(r)
         meta = {'host_precision': 'us' if type(r.get('recv_mono_us')) is int else 'ms',
                 'qxdm_valid': False, 'clock_status': 'unavailable'}
+        cell = _nr_cell_context(r, self.cells)
+        if cell:
+            meta['radio_context'] = cell
         if host is None:
             meta['host_precision'] = 'unknown'
         raw = r.get('qxdm_ts')
@@ -3028,7 +3084,7 @@ def export_decoded_jsonl(path, out_stream):
         out = dict(record)
         out['schema_version'] = 3
         out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
-        for stale in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+        for stale in ('radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
                       'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
                       'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
                       'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
@@ -3047,7 +3103,7 @@ def export_decoded_jsonl(path, out_stream):
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
-            'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
+            'radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
             'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
             'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
             'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
@@ -3167,6 +3223,9 @@ def _format_pcapng_comment(record, detail):
         parts.append(str(name))
     if det.get('radio', {}).get('summary'):
         parts.append(det['radio']['summary'])
+    context = det.get('radio_context')
+    if context:
+        parts.append('B821 context C%d / PLMN %s' % (context['index'], context['plmn']))
     if det.get('bearer_chain'):
         parts.append('bearer_chain=' + json.dumps(det['bearer_chain'], separators=(',', ':')))
     for field in ('qfis','copy_window','copy_delta_us'):

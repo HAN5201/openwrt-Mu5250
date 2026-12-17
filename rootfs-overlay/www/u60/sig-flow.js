@@ -23,9 +23,12 @@ function quality(r) {
 function bearerLabel(b) {
   return `PDU ${b.psi} → QFI ${b.qfi} → DRB ${b.drb} → LCID ${b.lcid}（组 ${b.group_id}）`;
 }
+function cellLabel(c) {
+  return c ? `C${c.index} · ${c.plmn} · PCI ${c.pci} / ${c.arfcn}` : '';
+}
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
-    r.radio?.summary,
+    cellLabel(r.radio_context), r.radio?.summary,
     r.qfis?.length ? 'QFI ' + r.qfis.join(', ') : '',
     r.copy_window === 'extended' ? '扩展窗字节一致' : '',
     ...(r.bearer_chain || []).slice(0,3).map(bearerLabel),
@@ -71,7 +74,7 @@ function procedures(events) {
     const name = normalize(e.name).replace(/^rrcresumerequest1$/, 'rrcresumerequest')
       .replace(/^authentictionfailure$/, 'authenticationfailure');
     if (e.layer === 'RRC' && ['rrcrelease','rrcconnectionrelease'].includes(name)) {
-      for (const [id, p] of active) if (p.rat === e.rat && p.radio) active.delete(id);
+      for (const [id, p] of active) if (p.rat === e.rat && (!e.cell || p.cell?.index === e.cell.index)) active.delete(id);
     }
     for (const d of definitions) {
       if (e.layer !== d.layer || (d.rat && e.rat !== d.rat)) continue;
@@ -90,13 +93,13 @@ function procedures(events) {
           (d.title !== 'PDU 会话建立' || e.pti !== 0);
         key = verifiable ? 'PSI ' + e.psi + ' / PTI ' + e.pti : '会话标识不足';
       }
-      const id = [e.rat,d.layer,d.title,key].join(':');
+      const id = [e.rat,d.layer,d.title,key,e.cell?.index ?? ''].join(':');
       let p = active.get(id);
       // NR RRCReject can follow setup or resume; do not invent a request.
-      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复:')) continue;
+      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复::'+(e.cell?.index ?? ''))) continue;
       if (!p || !verifiable || idx <= p.last || e.ms - p.start > (d.layer === 'RRC' ? 5000 : 15000) ||
           (d.kind === 'setup' && idx === 2 && !reject && p.tx != null && p.tx !== e.tx)) {
-        p = {rat:e.rat,title:d.title,key,steps:[],missing:[],status:'partial',refs:[],
+        p = {rat:e.rat,title:d.title,key,cell:e.cell,steps:[],missing:[],status:'partial',refs:[],
           start:e.ms, duration:null, last:-1, radio:d.layer === 'RRC', seen:[]};
         active.set(id,p); result.push(p);
       }
@@ -172,7 +175,7 @@ function buildFlow(items, status = {}) {
     if (r.truncated) hints.push('已保留 ' + r.length + ' / ' + (r.declared_payload_len ?? '?') + ' B');
     function event(v, layer, name, depth, src, links) {
       const [label,level] = quality(v);
-      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,
+      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,cell:r.radio_context,
         name:name || layer,level,quality:label,refs:links,channel:depth ? '' : r.channel,
         hint:depth ? '' : hints.join(' · ')};
       if (depth) e.parentSeq = r.seq;
@@ -370,7 +373,9 @@ function renderFlow(root, model, openDetail) {
         const card = add(cards, 'div', 'fp-card' + (active ? ' fp-active' : ''));
         const bar = add(card, 'div', 'fp-bar');
         add(bar, 'strong', '', [p.rat, p.title, p.key].filter(x => x != null && x !== '').join(' · '));
-        const status = p.status === 'complete' ? ['ok', '步骤齐全'] : p.status === 'rejected' ? ['warn', '观测到拒绝或失败'] : ['hint', '部分可见'];
+        const status = p.status === 'complete' ? ['ok', '步骤齐全'] : p.status === 'rejected' ? ['warn', p.title === '5G 注册' ? '本次尝试被拒' : '观测到拒绝或失败'] : ['hint', '部分可见'];
+        if (p.cell) add(card,'div','fp-dim',cellLabel(p.cell));
+        if (p.status === 'rejected' && p.title === '5G 注册') add(card,'div','fp-dim','仅表示此处收到拒绝消息。设备最终驻网状态请对照 NAS 独立查询。');
         add(bar, 'span', 'fp-' + status[0], status[1]);
         if (p.steps?.length) add(card, 'div', '', p.steps.join(' → '));
         if (p.cause) add(card, 'div', 'fp-warn', p.cause);
@@ -392,7 +397,7 @@ function renderFlow(root, model, openDetail) {
     for (const e of shown) {
       if (filter && !filter.has(e.seq) && !filter.has(e.parentSeq) && !(e.refs || []).some(id => filter.has(id))) continue;
       visible++;
-      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
+      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.cell?.index,e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
       const item = { e, prev, group, foldKey: 'batch:' + e.seq, count: 1, end: e.ms };
       if (group && run && run.group === group) {
         run.count++; run.end = e.ms;
@@ -465,7 +470,7 @@ function renderFlow(root, model, openDetail) {
       shaft.style.width = (target * 25) + '%';
       const body = add(right, 'div', 'fp-body');
       if (e.depth > 1) body.style.marginLeft = '34px';
-      add(body, 'div', 'fp-layer', [e.rat, e.layer, arrow, e.channel].filter(Boolean).join(' · '));
+      add(body, 'div', 'fp-layer', [e.rat, e.layer, arrow, e.channel, cellLabel(e.cell)].filter(Boolean).join(' · '));
       add(body, 'div', 'fp-title', (e.depth ? '↳ ' : '') + e.name);
       const meta = add(body, 'div', 'fp-meta');
       if (e.quality) add(meta, 'strong', 'fp-' + (['ok','warn','hint','muted'].includes(e.level) ? e.level : 'muted'), e.quality);
@@ -494,10 +499,12 @@ function renderFlow(root, model, openDetail) {
         add(panel,'summary','',info.summary);
         if (info.compact) add(panel,'div','fp-dim','列表已精简，点击记录序号查看完整无线详情。');
         const rule = v => [v.event, v.ttt_ms != null ? `TTT ${v.ttt_ms} ms` : '',
+          v.interval_ms != null ? `间隔 ${v.interval_ms} ms` : '', v.amount,
           v.hysteresis_db != null ? `迟滞 ${v.hysteresis_db} dB` : '', v.offset_db != null ? `偏移 ${v.offset_db} dB` : '',
           ...(v.thresholds || []).map(t => `${t.quantity || t.field} 门限索引 ${t.raw}`)].filter(Boolean).join(' · ');
         if (info.match) {
           add(panel,'div','',`已观测配置关联 · ${rule(info.match)}，不代表实测触发条件已满足`);
+          if (info.match.observed_gap_us != null) add(panel,'div','fp-dim',`距上一同配置报告 #${info.match.previous_seq}：${ms(info.match.observed_gap_us/1000)}，接收间隔与配置差 ${ms(info.match.interval_delta_us/1000)}，不据此判定漏报`);
           refs(panel,[info.match.link_seq,info.match.object_seq,info.match.report_seq],key+':cfg');
         } else if (info.measurement) add(panel,'div','fp-dim','当前窗口无完整配置映射，不能确认触发事件');
         for (const ob of info.config?.objects || []) add(panel,'div','',`对象 ${ob.id} · ${ob.rat || '未知制式'} · ARFCN ${ob.arfcn ?? '未知'}`);
