@@ -18,6 +18,7 @@ import time
 import warnings
 import stat
 import tempfile
+import subprocess
 import threading
 from queue import PriorityQueue
 from itertools import count
@@ -672,11 +673,125 @@ def _rrc_tx(value):
             return tx
 
 
+def extract_qfis(detail):
+    """Only use explicit QoS Flow Identifiers; never derive QFI from 5QI."""
+    if not detail.get('decoded') or detail.get('nas_encrypted'):
+        return []
+    values, pending = set(), [detail.get('value')]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get('name') == 'QFI':
+            value = str(node.get('value', ''))
+            if re.fullmatch('[0-9]{1,2}', value) and 1 <= int(value) <= 63:
+                values.add(int(value))
+        pending.extend(node.get('children') or ())
+    return sorted(values)
+
+
+def link_bearers(records, metadata):
+    """Join positive, capture-local evidence; never assign a default LCID.
+    Reconfiguration describes commanded edges, not successful activation.
+    Each edge retains its own record number; an absent identifier is unknown.
+    """
+    states = {}
+    for seq in sorted(records):
+        r, m = records[seq], metadata.get(str(seq))
+        cid = r.get('capture_id')
+        if not m or not cid or r.get('rat') != 'NR':
+            continue
+        m.pop('bearer_chain', None)
+        name = (m.get('rrc_name') or m.get('outer_name') or m.get('name') or r.get('name') or '').lower()
+        radio = m.get('radio') or {}
+        if name in ('rrcsetup','rrcreestablishment','rrcrelease','rrcresume') or radio.get('reset'):
+            states.pop(cid, None)
+        if (not m.get('decoded') or r.get('opaque') or r.get('diag_observed') or r.get('truncated')
+                or r.get('incomplete_segments') or m.get('qxdm_backstep') and r.get('layer') == 'RRC'):
+            if r.get('channel') == 'DL_DCCH' or 'reconfig' in name:
+                states.pop(cid, None)
+            continue
+        nas, drbs, channels = states.setdefault(cid, ({}, {}, {}))
+        changed, flows = set(), set()
+
+        def release(drb):
+            drbs.pop(drb, None)
+            for key, (mapped, _) in list(channels.items()):
+                if mapped == drb:
+                    channels.pop(key)
+
+        for n in (m.get('embedded_nas') or []) if r.get('layer') == 'RRC' else [m]:
+            if not n.get('decoded') or n.get('nas_encrypted'):
+                continue
+            psi = n.get('psi')
+            if type(psi) is not int or not 1 <= psi <= 15:
+                continue
+            label = str(n.get('inner_name') or n.get('name') or name).lower()
+            if 'pdu session release complete' in label or 'pdu session establishment request' in label:
+                for key in list(nas):
+                    if key[0] == psi:
+                        nas.pop(key)
+                for drb, (p, _) in list(drbs.items()):
+                    if p == psi:
+                        release(drb)
+                continue
+            for qfi in n.get('qfis') or ():
+                if type(qfi) is int and 1 <= qfi <= 63:
+                    nas[psi, qfi] = seq
+                    flows.add((psi, qfi))
+        if r.get('layer') == 'RRC' and r.get('direction') == 'downlink':
+            for drb in radio.get('release_drb', []):
+                release(drb)
+            for b in radio.get('bearers', []):
+                drb, psi = b.get('id'), b.get('psi')
+                if type(drb) is not int or not 1 <= drb <= 32:
+                    continue
+                if psi is not None and drb in drbs and drbs[drb][0] != psi:
+                    release(drb)
+                if type(psi) is int and 1 <= psi <= 15:
+                    drbs.setdefault(drb, (psi, {}))
+                if drb not in drbs:
+                    continue
+                psi, edges = drbs[drb]
+                for qfi in b.get('qfi_release', []):
+                    edges.pop(qfi, None)
+                for qfi in b.get('qfi_add', []):
+                    if type(qfi) is int and 1 <= qfi <= 63:
+                        edges[qfi] = seq
+                changed.add(drb)
+            for g in radio.get('groups', []):
+                gid = g.get('group_id')
+                if type(gid) is not int:
+                    continue
+                for lcid in g.get('release_lcid', []):
+                    channels.pop((gid, lcid), None)
+                for ch in g.get('logical_channels', []):
+                    channels[gid, ch['lcid']] = (ch['drb'], seq)
+                    changed.add(ch['drb'])
+        links = []
+        for drb, (psi, mapping) in drbs.items():
+            for qfi, drb_seq in mapping.items():
+                if drb not in changed and (psi,qfi) not in flows:
+                    continue
+                for (gid, lcid), (mapped, lseq) in channels.items():
+                    if mapped != drb:
+                        continue
+                    edge = dict(psi=psi, qfi=qfi, drb=drb, drb_seq=drb_seq,
+                                group_id=gid, lcid=lcid, lcid_seq=lseq)
+                    if (psi, qfi) in nas:
+                        edge['qfi_seq'] = nas[psi,qfi]
+                    links.append(edge)
+        if links:
+            m['bearer_chain'] = links[:32]
+
+
 def _nas_summary(detail, rat, payload):
     """Compact protocol metadata. No raw octets or subscriber identities."""
     out = {k: detail[k] for k in ('name', 'decoded', 'psi', 'pti', 'cause_code', 'cause_text',
                                   'security_header_type', 'security_header_label', 'outer_name', 'inner_name')
            if detail.get(k) is not None}
+    if rat == 'NR' and (qfis := extract_qfis(detail)):
+        out['qfis'] = qfis
     out.update(nas_bytes=len(payload), nas_encrypted=bool(detail.get('nas_encrypted')),
                nas_decrypted=bool(detail.get('nas_decrypted')))
     if payload:
@@ -868,8 +983,12 @@ def _radio_group(g):
         x.setdefault('scells', []).append(c)
     if g.get('sCellToReleaseList'):
         x['release_scells'] = list(g['sCellToReleaseList'])
+    if g.get('rlc-BearerToReleaseList'):
+        x['release_lcid'] = list(g['rlc-BearerToReleaseList'])
     for row in g.get('rlc-BearerToAddModList', []):
         kind, ident = _radio_choice(row.get('servedRadioBearer'))
+        if kind == 'srb-Identity':
+            x.setdefault('release_lcid', []).append(row['logicalChannelIdentity'])
         if kind == 'drb-Identity':
             x.setdefault('logical_channels', []).append({'lcid': row['logicalChannelIdentity'], 'drb': ident})
     return x
@@ -1569,36 +1688,102 @@ def _network_sample(s, wds, now):
     return out
 
 
+def _parse_serving_system(text):
+    # qmicli builds use both 'PS:' and 'PS attach state:'. Never retain
+    # operator, area, phone number or any other serving-system fields.
+    def field(label, allowed):
+        m = re.search(r"(?im)^\s*" + label + r":\s*'([a-z0-9-]+)'", text)
+        return m[1].lower() if m and m[1].lower() in allowed else None
+    reg = field('Registration state', ('registered','not-registered','not-registered-searching',
+                                        'registration-denied','unknown'))
+    if not reg:
+        return {}
+    result = {'registration':reg}
+    for part in ('PS', 'CS'):
+        value = field(part + '(?: attach state)?', ('attached','detached','unknown'))
+        if value:
+            result[part.lower()+'_attach'] = value
+    radios = re.findall(r"(?im)^\s*\[\d+\]:\s*'(5gnr|nr5g|lte)'", text)
+    if radios:
+        result['rat'] = 'NR' if any(x.lower() != 'lte' for x in radios) else 'LTE'
+    return result
+
+
+def _nas_direct_sample():
+    try:
+        proc = subprocess.run(['/usr/bin/qmicli','-d','qrtr://3','--nas-get-serving-system'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=2, check=False, text=True, env=dict(os.environ, LC_ALL='C'))
+        return {} if proc.returncode else _parse_serving_system(proc.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return {}
+
+
+_WDS_REASONS = {1:'未指定', 2:'客户端结束'}
+_WDS_INTERNAL = {
+    201:'内部错误', 202:'会话已结束', 205:'正在关闭', 206:'网络侧发起终止',
+    208:'不允许 IPv4 会话', 209:'IPv4 会话受限', 210:'不允许 IPv6 会话', 211:'IPv6 会话受限',
+    212:'调制解调器重启', 215:'正在关闭物理链路', 219:'低功耗或关机', 220:'APN 已禁用',
+    227:'PDN 空闲计时器到期', 230:'APN 不匹配', 231:'IP 版本不匹配', 233:'配置文件无效',
+    237:'接口正在使用', 239:'漫游时禁止该 APN', 240:'APN 参数变化',
+}
+
+
+def _annotate_wds(event):
+    if event.get('source') != 'wds_indication':
+        return event
+    event = dict(event)
+    if event.get('reason') in _WDS_REASONS:
+        event['reason_text'] = _WDS_REASONS[event['reason']]
+    if event.get('verbose_type') == 2 and event.get('verbose_code') in _WDS_INTERNAL:
+        event['verbose_text'] = _WDS_INTERNAL[event['verbose_code']]
+    return event
+
+
 class NetworkTimeline:
-    """Bounded, capture-scoped sidecar. Never insert pseudo-packets in the raw log."""
+    """Single writer. All qmicli calls run off the IPC and acquisition lanes."""
     def __init__(self):
         self.cid = None
         self.events = []
         self.last = {}
-        self.started = self.indication = self.dropped = 0
+        self.last_nas = None
+        self.started = self.dropped = 0
+        self.recent = []
 
-    def update(self, cid, stamp, snapshot, note):
+    def update(self, cid, stamp, snapshot, note, nas=None, begin=None):
         if self.cid != cid:
             self.__init__()
-            self.cid = cid
-            self.started = stamp
+            self.cid, self.started = cid, begin if begin is not None else stamp
         initial = not self.events
+        count = len(self.events)
         changes = {k:v for k,v in snapshot.items() if self.last.get(k) != v}
         self.last = dict(snapshot)
-        count = len(self.events)
-        t = note.get('mono_us')
-        if (type(t) is int and self.started <= t <= stamp and t > self.indication
-                and note.get('family') in (4,6) and note.get('status') in ('connected','disconnected','suspended','authenticating','unknown')):
-            self.indication = t
-            event = {'source':'wds_indication', 'at_us':t, 'family':note['family'], 'status':note['status']}
+        history = note.get('history')
+        for n in (history[-16:] if isinstance(history,list) and history else [note]):
+            if not isinstance(n,dict):
+                continue
+            t, family, status = n.get('mono_us'), n.get('family'), n.get('status')
+            if not (type(t) is int and self.started <= t <= stamp and family in (4,6) and
+                    status in ('connected','disconnected','suspended','authenticating','unknown')):
+                continue
+            identity = (t, family, status)
+            if identity in self.recent:
+                continue
+            self.recent = (self.recent + [identity])[-32:]
+            event = {'source':'wds_indication', 'at_us':t, 'family':family, 'status':status}
             for k in ('reason','verbose_type','verbose_code'):
-                if type(note.get(k)) is int and note[k] != -1:
-                    event[k] = note[k]
-            self.events.append(event)
+                if type(n.get(k)) is int and n[k] != -1:
+                    event[k] = n[k]
+            self.events.append(_annotate_wds(event))
         if changes:
             self.events.append({'source':'state_sample','at_us':stamp,'baseline':initial,'changes':changes})
+        if nas and nas != self.last_nas:
+            self.events.append(dict(nas, source='nas_snapshot', at_us=stamp, begin_us=begin,
+                                    baseline=self.last_nas is None))
+            self.last_nas = dict(nas)
         if len(self.events) == count:
             return False
+        self.events.sort(key=lambda e:e['at_us'])
         if len(self.events) > NETWORK_LIMIT:
             self.dropped += len(self.events) - NETWORK_LIMIT
             self.events = self.events[-NETWORK_LIMIT:]
@@ -1607,8 +1792,13 @@ class NetworkTimeline:
     def poll(self):
         status = _small_json(STATUS_FILE)
         cid, pid = status.get('capture_id'), status.get('pid')
-        if not (status.get('running') and status.get('capture_ready') and isinstance(cid, str) and cid
+        if not (status.get('running') and status.get('capture_ready') and isinstance(cid,str) and cid
                 and type(pid) is int and pid > 1 and os.path.isdir('/proc/%d' % pid)):
+            return False
+        begin = time.monotonic_ns() // 1000
+        nas = _nas_direct_sample()
+        now = _small_json(STATUS_FILE)
+        if not now.get('running') or now.get('capture_id') != cid or now.get('pid') != pid:
             return False
         state = _network_sample(_small_json(STATE_FILE), _wds_ready(WDS_ENV), int(time.time()))
         note = _small_json(WDS_NOTE)
@@ -1617,10 +1807,10 @@ class NetworkTimeline:
             saved = _small_json(NETWORK_FILE)
             if saved.get('capture_id') == cid and isinstance(saved.get('events'), list):
                 self.__init__()
-                self.cid, self.started = cid, stamp
+                self.cid, self.started = cid, begin
                 self.events = saved['events'][-NETWORK_LIMIT:]
                 self.dropped = int(saved.get('dropped') or 0)
-        if self.update(cid, stamp, state, note):
+        if self.update(cid, stamp, state, note, nas, begin):
             tmp = None
             try:
                 with tempfile.NamedTemporaryFile('w',dir=os.path.dirname(NETWORK_FILE),delete=False) as stream:
@@ -1632,9 +1822,41 @@ class NetworkTimeline:
                     os.unlink(tmp)
         return True
 
+    def observe(self, stop, active):
+        while not stop.is_set():
+            try:
+                running = self.poll()
+            except (OSError, ValueError, TypeError):
+                running = False
+            if running:
+                active.set()
+            else:
+                active.clear()
+            # Bound background work; no second WDS client or busy poll.
+            fast = running and (time.monotonic_ns()//1000 - self.started < 30000000 or
+                                not self.last_nas or self.last_nas['registration'] != 'registered' or
+                                self.last.get('wds_session') == 'missing')
+            stop.wait(0.45 if fast else 1.0)
+
 
 def _attach_network(path, records, metadata):
-    if path != CAPTURE_PATH or not records:
+    if not records:
+        return
+    # A decoded JSONL is self-contained. Do not silently strip sidecar data
+    # on re-export, or attach the live capture's events to another session.
+    if os.fspath(path) != os.fspath(CAPTURE_PATH):
+        for seq, record in records.items():
+            events = record.get('network_events')
+            if not isinstance(events, list):
+                continue
+            valid = [_annotate_wds(e) for e in events[-NETWORK_LIMIT:] if isinstance(e,dict)
+                     and type(e.get('at_us')) is int and 0 <= e['at_us'] < 2**63
+                     and e.get('source') in ('state_sample','nas_snapshot','wds_indication')
+                     and len(json.dumps(e)) <= 4096]
+            if valid:
+                metadata[str(seq)]['network_events'] = valid
+            if type(record.get('network_evicted')) is int:
+                metadata[str(seq)]['network_evicted'] = record['network_evicted']
         return
     sample = _small_json(NETWORK_FILE)
     cid = sample.get('capture_id')
@@ -1651,7 +1873,7 @@ def _attach_network(path, records, metadata):
         if not isinstance(event, dict) or type(event.get('at_us')) is not int:
             continue
         i = min(len(times)-1,bisect_left(times, (event['at_us'],)))
-        metadata[str(times[i][1])].setdefault('network_events', []).append(event)
+        metadata[str(times[i][1])].setdefault('network_events', []).append(_annotate_wds(event))
     if sample.get('dropped'):
         metadata[str(times[0][1])]['network_evicted'] = sample['dropped']
 
@@ -1752,6 +1974,7 @@ def _link_observations(records, metadata):
     body is manufactured for a header. Reject ambiguous and many-to-one links.
     """
     link_radio(records, metadata)
+    link_bearers(records, metadata)
     heads, children = {}, []
     for seq, r in records.items():
         item = metadata.get(str(seq))
@@ -2147,6 +2370,10 @@ def decode_record_cached(record):
     direction = inferred_nas_direction(record)
     if direction:
         detail["direction"] = direction
+    if record.get('rat') == 'NR' and record.get('layer') != 'RRC':
+        qfis = extract_qfis(detail)
+        if qfis:
+            detail['qfis'] = qfis
     flow = _flow_cache(record, detail)
     encoded = json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     with CACHE_LOCK:
@@ -2157,7 +2384,7 @@ def decode_record_cached(record):
             DETAIL_CACHE[key] = encoded
             DETAIL_CACHE_BYTES += len(encoded)
         fields = {k: detail[k] for k in (
-            'psi', 'pti', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_decrypted',
+            'psi', 'pti', 'qfis', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_decrypted',
             'nas_security_types', 'security_header_type', 'security_header_label') if k in detail}
         fields['_flow'] = flow
         NAME_CACHE[key] = (detail.get('name'), detail.get('direction'), fields)
@@ -2217,7 +2444,7 @@ class DecodeLane:
         self.thread.join()
 
 
-def _link_embedded(row_contexts, snapshot, metadata):
+def _link_embedded(row_contexts, snapshot, metadata, records=None):
     """Only collapse unique, byte-identical copies within the visible window.
 
     This is independent of the encrypted/plain timing heuristic. Keep both
@@ -2230,6 +2457,10 @@ def _link_embedded(row_contexts, snapshot, metadata):
         cid, stamp, _, direction, layer, rat = context
         if not cid:
             continue
+        r = (records or {}).get(seq, {})
+        if r.get('truncated') or r.get('incomplete_segments') or r.get('opaque'):
+            continue
+        stamp = _host_us(r) if type(r.get('recv_mono_us')) is int else stamp * 1000
         direction = snapshot.get(key, (None, None))[1] or direction
         if direction not in ('uplink', 'downlink'):
             continue
@@ -2257,19 +2488,30 @@ def _link_embedded(row_contexts, snapshot, metadata):
         for parent, idx, stamp, key, target in children:
             if target != field or 'parent_seq' in metadata[str(parent)]:
                 continue
-            matches = [seq for seq, ts in direct.get(key, ()) if abs(ts - stamp) <= 120]
-            for seq in matches:
+            # Preserve the 120 ms window. Extend to 300 ms only for NR RRC
+            # copies with precise receive times and no competing copy either way.
+            matches = []
+            for seq, ts in direct.get(key, ()):
+                delta = ts - stamp
+                extended = (field == 'direct_seq' and key[1] == 'NR' and records and
+                            all(type(records.get(i, {}).get('recv_mono_us')) is int for i in (seq,parent)))
+                if abs(delta) <= (300000 if extended else 120000):
+                    matches.append((seq, delta))
+            for seq, _ in matches:
                 uses[seq] = uses.get(seq, 0) + 1
             if len(matches) == 1:
-                candidates.append((parent, idx, matches[0]))
-        for parent, idx, seq in candidates:
+                candidates.append((parent, idx, *matches[0]))
+        for parent, idx, seq, delta in candidates:
             if uses[seq] != 1 or 'parent_seq' in metadata[str(seq)]:
                 continue
             owner = metadata[str(parent)]
             if idx is not None:
                 owner = owner['embedded_nas'][idx]
             owner[field] = seq
-            metadata[str(seq)]['parent_seq'] = parent
+            tag = 'extended' if abs(delta) > 120000 else 'strict'
+            metadata[str(seq)].update(parent_seq=parent, copy_window=tag, copy_delta_us=delta)
+            if tag == 'extended':
+                owner.update(copy_window=tag, copy_delta_us=delta)
 
 
 def decode_names(path, limit, lane=None, *, cached_only=False):
@@ -2340,13 +2582,13 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
                     item.update({k: v for k, v in hint.items() if k != 'security_type'})
                 item.pop('nas_security_types', None)
                 metadata[str(seq)] = item
-    _link_embedded(row_contexts, name_snap, metadata)
     scoped = {}
     for seq, (record, clock) in signals.items():
         if record.get('capture_id'):
             item = metadata.setdefault(str(seq), {})
             item.update(clock, capture_id=record['capture_id'])
             scoped[seq] = record
+    _link_embedded(row_contexts, name_snap, metadata, scoped)
     _link_observations(scoped, metadata)
     _attach_network(path, scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
@@ -2449,7 +2691,7 @@ def _detail_evidence(record, detail):
         if record.get('diag_observed') or detail.get('embedded_nas') or detail.get('radio') or record.get('layer') == 'NAS':
             meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
             if meta.get('capture_id') == record['capture_id']:
-                for k in ('parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
+                for k in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
                           'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
                     if k in meta:
                         out[k] = meta[k]
@@ -2584,18 +2826,12 @@ def serve_connections(server):
             lane.submit(1, decoder_module, prewarm, PREWARM_MODULES[prewarm])
         server.settimeout(1.0)
         last_active = time.monotonic()
-        network = NetworkTimeline()
-        next_sample = 0
+        stop, active = threading.Event(), threading.Event()
+        observer = threading.Thread(target=NetworkTimeline().observe, args=(stop, active), daemon=True)
+        observer.start()
         while time.monotonic() - last_active < WORKER_IDLE_SEC:
-            now = time.monotonic()
-            if now >= next_sample:
-                next_sample = now + 1.0
-                try:
-                    if network.poll():
-                        last_active = now
-                except (OSError, ValueError, TypeError):
-                    # Supplemental evidence must not take down the decoder.
-                    pass
+            if active.is_set():
+                last_active = time.monotonic()
             try:
                 conn, _ = server.accept()
             except socket.timeout:
@@ -2614,6 +2850,9 @@ def serve_connections(server):
             clients.append(client)
             client.start()
     finally:
+        if 'observer' in locals() and observer.is_alive():
+            stop.set()
+            observer.join(timeout=3)
         for client in clients:
             client.join()
         lane.close()
@@ -2776,7 +3015,7 @@ def _load_records_and_details(path, decode_details=True):
             item = metadata[str(seq)]
             if len(groups) == 1 and r.get('layer') == 'RRC' and item.get('nas_encrypted'):
                 item.update(with_nas_hint(r, item, path=path))
-        _link_embedded(contexts, snapshot, metadata)
+        _link_embedded(contexts, snapshot, metadata, by_seq)
         _link_observations(by_seq, metadata)
         _attach_network(path, by_seq, metadata)
     return pairs
@@ -2789,7 +3028,7 @@ def export_decoded_jsonl(path, out_stream):
         out = dict(record)
         out['schema_version'] = 3
         out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
-        for stale in ('radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+        for stale in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
                       'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
                       'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
                       'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
@@ -2808,7 +3047,7 @@ def export_decoded_jsonl(path, out_stream):
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
-            'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
+            'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
             'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
             'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
             'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
@@ -2928,8 +3167,11 @@ def _format_pcapng_comment(record, detail):
         parts.append(str(name))
     if det.get('radio', {}).get('summary'):
         parts.append(det['radio']['summary'])
-    for event in det.get('network_events', []):
-        parts.append('status-observation=' + json.dumps(event, separators=(',', ':')))
+    if det.get('bearer_chain'):
+        parts.append('bearer_chain=' + json.dumps(det['bearer_chain'], separators=(',', ':')))
+    for field in ('qfis','copy_window','copy_delta_us'):
+        if field in det:
+            parts.append('%s=%s' % (field, det[field]))
     parts.append('source=' + str(record.get('source') or 'zlog'))
     parts.append('time=' + ('host-us' if type(record.get('ts_us')) is int else 'host-ms'))
     for field in ('evidence', 'hint_evidence', 'rrc_tx', 'parent_seq', 'inner_seq', 'inference_seq',
@@ -2938,7 +3180,7 @@ def _format_pcapng_comment(record, detail):
             parts.append('%s=%s' % (field, det[field]))
     for child in det.get('embedded_nas') or ():
         parts.append('embedded=' + str(child.get('name') or 'NAS'))
-        for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence'):
+        for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence', 'qfis', 'copy_window', 'copy_delta_us'):
             if child.get(field) is not None:
                 parts.append('child.%s=%s' % (field, child[field]))
     if record.get('diag_ambiguous'):
@@ -2967,10 +3209,10 @@ def _format_pcapng_comment(record, detail):
     return ' | '.join(parts)[:15000]
 
 
-def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment):
+def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment, interface=0):
     pkt_pad = b'\x00' * ((-len(frame)) % 4)
     opts = (_pcapng_opt(1, comment.encode('utf-8')) + struct.pack('<HH', 0, 0)) if comment else b''
-    epb_body = struct.pack('<IIIII', 0, ts_high, ts_low, len(frame), orig_len) + frame + pkt_pad + opts
+    epb_body = struct.pack('<IIIII', interface, ts_high, ts_low, len(frame), orig_len) + frame + pkt_pad + opts
     out_bin_stream.write(_pcapng_block(0x00000006, epb_body))
 
 
@@ -2995,7 +3237,35 @@ def export_pcapng(path, out_bin_stream):
     except Exception:
         pairs = _load_records_and_details(path, decode_details=False)
     written = 0
+    # Separate JSON Exported PDU interface, never fabricate a zero-byte OTA
+    # packet or assign a monotonic clock value directly as a Unix timestamp.
+    events = []
+    for r, d in pairs:
+        for e in (d or {}).get('network_events', ()):
+            mono, wall = _host_us(r), _host_us(r, 'ts')
+            if mono is None or wall is None or type(e.get('at_us')) is not int:
+                continue
+            ts = wall + e['at_us'] - mono
+            if 0 <= ts < 2**64:
+                events.append((e['at_us'],ts,r.get('seq'),e))
+    events.sort(key=lambda v:v[0], reverse=True)
+    if events:
+        opts = (_pcapng_opt(2, b'u60-network-state') + _pcapng_opt(9, b'\x06') +
+                _pcapng_opt(3, b'Host status observations only, NOT OTA; wall time estimated via anchor') + b'\x00'*4)
+        out_bin_stream.write(_pcapng_block(1, struct.pack('<HHI',252,0,65535) + opts))
+
+    def flush_events(through=None):
+        nonlocal written
+        while events and (through is None or events[-1][0] <= through):
+            _, ts, anchor, event = events.pop()
+            payload = json.dumps(event, ensure_ascii=False, separators=(',',':')).encode('utf8')
+            frame = _build_exported_pdu_tlvs('json', None) + payload
+            comment = 'status-observation=' + payload.decode('utf8') + ' | not OTA | anchor=#%s' % anchor
+            _write_pcapng_epb(out_bin_stream, ts >> 32, ts & 0xffffffff, frame, len(frame), comment, 1)
+            written += 1
     for record, detail in pairs:
+        if _host_us(record) is not None:
+            flush_events(_host_us(record))
         if detail and detail.get('direction'):
             record = dict(record, direction=detail['direction'])
         parts = _build_exported_pdu_parts(record)
@@ -3035,6 +3305,7 @@ def export_pcapng(path, out_bin_stream):
                 cap_parts.append('截断 %d/%d B' % (len(inner_bytes), max(len(inner_bytes), decl_cap_len)))
                 _write_pcapng_epb(out_bin_stream, ts_high, ts_low, cap_frame, cap_orig_len, ' | '.join(cap_parts))
                 written += 1
+    flush_events()
     out_bin_stream.flush()
     return written
 

@@ -86,4 +86,13 @@ model = buildFlow([r(1,'rrcReconfiguration','downlink'),r(2,'measurementReport',
 assert.equal(model.events[1].radio.match.event,'A3');
 assert.match(evidence({...a,radio}),/measId 3/);
 assert(!buildFlow([{...a,radio,truncated:true}]).events[0].radio);
+const edge = {psi:2,qfi:1,drb:2,lcid:5,group_id:0,drb_seq:1,lcid_seq:1};
+model=buildFlow([{...a,bearer_chain:[edge],network_events:[
+  {at_us:1000000,source:'nas_snapshot',registration:'not-registered-searching',ps_attach:'detached'},
+  {at_us:1000010,source:'wds_indication',family:6,status:'disconnected',verbose_text:'低功耗或关机'}]}]);
+assert.equal(model.events.length,1);
+assert.match(model.network[0].label,/搜索中.*已分离/);
+assert.match(model.network[1].label,/低功耗或关机/);
+assert.match(evidence({...a,bearer_chain:[edge]}),/PDU 2 → QFI 1 → DRB 2 → LCID 5/);
+assert.equal(model.events[0].chain[0].lcid,5);
 console.log('Signal flow tests passed');

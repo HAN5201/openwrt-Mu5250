@@ -20,9 +20,15 @@ function quality(r) {
   if (r.nas_decrypted && r.layer !== 'RRC') return ['已解密', 'ok'];
   return [r.layer === 'RRC' ? 'RRC 已解码' : '已解码', 'ok'];
 }
+function bearerLabel(b) {
+  return `PDU ${b.psi} → QFI ${b.qfi} → DRB ${b.drb} → LCID ${b.lcid}（组 ${b.group_id}）`;
+}
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
     r.radio?.summary,
+    r.qfis?.length ? 'QFI ' + r.qfis.join(', ') : '',
+    r.copy_window === 'extended' ? '扩展窗字节一致' : '',
+    ...(r.bearer_chain || []).slice(0,3).map(bearerLabel),
     r.candidate_parent_seq ? '同长候选：#' + r.candidate_parent_seq + ' 内嵌 ' + r.candidate_name + '（非正文匹配）' : '',
     r.qxdm_backstep ? '基带时标回退' : r.clock_status === 'discontinuity' ? '新时钟段' : '',
     r.clock_status === 'estimated' && num(r.modem_relative_us) != null ? '基带相对估计 ' + r.modem_relative_us / 1000 + ' ms' : '',
@@ -112,11 +118,17 @@ function procedures(events) {
 }
 
 function networkLabel(event) {
+  if (event.source === 'nas_snapshot') {
+    const reg = {registered:'已注册','not-registered':'未注册','not-registered-searching':'搜索中','registration-denied':'注册被拒'};
+    const ps = {attached:'已附着',detached:'已分离'};
+    return ['NAS 独立查询',reg[event.registration] || '状态未知',event.ps_attach ? 'PS '+(ps[event.ps_attach] || '未知') : '',event.rat,
+      Number.isSafeInteger(event.begin_us) ? `查询跨度 ${Math.round((event.at_us-event.begin_us)/1000)} ms` : ''].filter(Boolean).join(' · ');
+  }
   if (event.source === 'wds_indication') {
     const st = {connected:'已连接',disconnected:'已断开',suspended:'已挂起',authenticating:'认证中'};
     return [`WDS 客户端 ${event.family} · ${st[event.status] || '未知状态'}`,
       event.reason != null ? '原因码 ' + event.reason : '',
-      event.verbose_code != null ? `详细原因 ${event.verbose_type}/${event.verbose_code}` : ''].filter(Boolean).join(' · ');
+      event.reason_text,event.verbose_code != null ? `详细原因 ${event.verbose_type}/${event.verbose_code}` : '',event.verbose_text].filter(Boolean).join(' · ');
   }
   const c = event.changes || {};
   const ready = {ready4:'IPv4 句柄',ready6:'IPv6 句柄',ready46:'双栈句柄',ready:'已就绪',missing:'无会话文件',unknown:'状态未知'};
@@ -164,6 +176,9 @@ function buildFlow(items, status = {}) {
         name:name || layer,level,quality:label,refs:links,channel:depth ? '' : r.channel,
         hint:depth ? '' : hints.join(' · ')};
       if (depth) e.parentSeq = r.seq;
+      if (!depth && level === 'ok') e.chain = r.bearer_chain;
+      if (level === 'ok' && (!v.inner_name || name === v.inner_name)) e.qfis = v.qfis;
+      if (v.copy_window === 'extended') e.hint = `扩展窗字节一致 · 接收差 ${Math.abs(v.copy_delta_us)/1000} ms`;
       if (r.clock_status === 'estimated' && num(r.modem_relative_us) != null && r.clock_domain) {
         e.domain = r.clock_domain + ' / ' + r.clock_epoch;
         e.relativeUs = r.modem_relative_us;
@@ -462,6 +477,13 @@ function renderFlow(root, model, openDetail) {
       refs(meta, (e.refs || []).filter(id => id !== e.seq && id !== e.parentSeq), 'refs:' + e.seq + ':' + e.depth);
       if (row.count > 1) button(meta, row.expanded ? '收起本组' : '×' + row.count + ' · 至 ' + ms(row.end) + ' · 展开', () => toggle(row.foldKey), row.foldKey);
       if (e.hint) add(body, 'div', 'fp-hint', e.hint);
+      if (e.qfis?.length) add(meta,'span','','QFI '+e.qfis.join(', '));
+      for (const b of e.chain || []) {
+        const chain = add(body,'div','fp-network');
+        add(chain,'strong','',bearerLabel(b));
+        add(chain,'div','fp-dim','配置关联，非激活确认');
+        refs(chain,[...new Set([b.qfi_seq,b.drb_seq,b.lcid_seq])].filter(Number.isInteger),'bearer:'+e.seq+':'+b.drb+':'+b.lcid);
+      }
       if (e.radio) {
         const info = e.radio, key = 'radio:' + e.seq;
         const panel = add(body,'details','fp-network');

@@ -50,6 +50,15 @@ class SignalingDecodeTest(unittest.TestCase):
                 self.assertNotIn('direct_seq', meta(alt, parent)['2']['embedded_nas'][0])
             m = meta(direct, parent, dict(direct, seq=5))
             self.assertNotIn('direct_seq', m['2']['embedded_nas'][0])
+            precise = dict(parent, recv_mono_us=300090, recv_mono_ms=300)
+            d = dict(direct, recv_mono_us=100000, recv_mono_ms=100)
+            wide = meta(d, precise)
+            self.assertEqual(wide['1']['parent_seq'], 2)
+            self.assertEqual(wide['1']['copy_window'], 'extended')
+            self.assertEqual(wide['1']['copy_delta_us'], -200090)
+            for other in (dict(d,seq=4,recv_mono_us=300080),dict(precise,seq=4)):
+                self.assertNotIn('direct_seq',meta(d,precise,other)['2']['embedded_nas'][0])
+            self.assertNotIn('direct_seq',meta(d,dict(precise,recv_mono_us=400001))['2']['embedded_nas'][0])
             m = meta(direct, inner)
             self.assertEqual(m['1']['inner_seq'], 3)
             self.assertEqual(m['3']['parent_seq'], 1)
@@ -814,7 +823,7 @@ class SignalingDecodeTest(unittest.TestCase):
         self.assertEqual(len(clock.events),1)
         self.assertTrue(clock.events[0]['baseline'])
         clock.update('a',20,status,dict(stale,mono_us=19,reason=1,verbose_code=-1,ipv4='private'))
-        self.assertEqual(clock.events[-1],dict(at_us=19,source='wds_indication',status='disconnected',family=4,reason=1))
+        self.assertEqual(clock.events[-1],dict(at_us=19,source='wds_indication',status='disconnected',family=4,reason=1,reason_text='未指定'))
         for i in range(140):
             clock.update('a',i+21,dict(registered=bool(i%2)),{})
         self.assertEqual(len(clock.events),128)
@@ -933,6 +942,79 @@ class SignalingDecodeTest(unittest.TestCase):
         link({5: rows[5]}, meta)
         self.assertNotIn('match', meta['5']['radio'])
 
+    def test_chain_extracts_only_explicit_qfi_not_5qi(self):
+        ex = DECODER['extract_qfis']
+        detail = {'decoded': True, 'nas_encrypted': False, 'value': {'children': [
+            {'name': 'QFI', 'value': '1'}, {'name': '5QI', 'value': '9'},
+            {'name': 'QFI', 'value': '1'}, {'name': 'QFI', 'value': '63'}]}}
+        self.assertEqual(ex(detail), [1, 63])
+        self.assertEqual(ex({'decoded': True, 'nas_encrypted': True, 'value': detail['value']}), [])
+        self.assertEqual(ex({'decoded': True, 'value': {'children': [{'name': 'QFI', 'value': '64'}]}}), [])
+        self.assertEqual(ex({'decoded': True, 'value': {'children': [{'name': '5QI', 'value': '1'}]}}), [])
+
+    def test_chain_keeps_sessions_and_same_qfi_separate(self):
+        link = DECODER['link_bearers']
+        records = {i: {'capture_id': 'one', 'rat': 'NR', 'layer': layer, 'direction': direction,
+                       'channel': channel, 'name': name}
+                   for i, layer, direction, channel, name in (
+                       (1, 'NAS', 'downlink', '5GSM', 'accept'),
+                       (2, 'NAS', 'downlink', '5GSM', 'accept'),
+                       (3, 'RRC', 'downlink', 'DL_DCCH', 'rrcReconfiguration'))}
+        metadata = {
+            '1': {'decoded': True, 'psi': 1, 'qfis': [1]},
+            '2': {'decoded': True, 'psi': 2, 'qfis': [1]},
+            '3': {'decoded': True, 'radio': {'bearers': [
+                {'id': 2, 'psi': 1, 'qfi_add': [1]}],
+                'groups': [{'group_id': 0, 'logical_channels': [{'drb': 2, 'lcid': 5}]}]}}
+        }
+        link(records, metadata)
+        self.assertEqual(metadata['3']['bearer_chain'], [
+            {'psi': 1, 'qfi': 1, 'qfi_seq': 1, 'drb': 2, 'drb_seq': 3,
+             'lcid': 5, 'group_id': 0, 'lcid_seq': 3}])
+        self.assertNotIn('bearer_chain', metadata['1'])
+
+    def test_chain_is_ordered_and_does_not_fill_missing_edges(self):
+        link = DECODER['link_bearers']
+        records = {1: {'capture_id': 'a', 'rat': 'NR', 'layer': 'RRC', 'direction': 'downlink',
+                       'channel': 'DL_DCCH', 'name': 'rrcReconfiguration'},
+                   2: {'capture_id': 'a', 'rat': 'NR', 'layer': 'NAS', 'direction': 'downlink',
+                       'channel': '5GSM', 'name': 'accept'},
+                   3: {'capture_id': 'a', 'rat': 'NR', 'layer': 'RRC', 'direction': 'downlink',
+                       'channel': 'DL_DCCH', 'name': 'rrcReconfiguration'}}
+        metadata = {
+            '1': {'decoded': True, 'radio': {'bearers': [{'id': 4, 'psi': 2, 'qfi_add': [7]}],
+                 'groups': [{'group_id': 0, 'logical_channels': [{'drb': 4, 'lcid': 6}]}]}},
+            '2': {'decoded': True, 'psi': 2, 'qfis': [7]},
+            '3': {'decoded': True, 'radio': {'groups': [{'group_id': 0,
+                 'release_lcid': [6]}]}}}
+        link(records, metadata)
+        self.assertEqual(metadata['1']['bearer_chain'][0]['psi'], 2)
+        self.assertEqual(metadata['1']['bearer_chain'][0]['qfi'], 7)
+        self.assertNotIn('bearer_chain', metadata['3'])
+
+    def test_chain_resets_incomplete_and_separates_captures_and_rat(self):
+        link = DECODER['link_bearers']
+        records = {
+            1: {'capture_id': 'a', 'rat': 'NR', 'layer': 'RRC', 'direction': 'downlink',
+                'channel': 'DL_DCCH', 'name': 'rrcReconfiguration'},
+            2: {'capture_id': 'b', 'rat': 'NR', 'layer': 'RRC', 'direction': 'downlink',
+                'channel': 'DL_DCCH', 'name': 'rrcReconfiguration'},
+            3: {'capture_id': 'a', 'rat': 'NR', 'layer': 'RRC', 'direction': 'downlink',
+                'channel': 'DL_DCCH', 'name': 'rrcSetup', 'truncated': True},
+            4: {'capture_id': 'a', 'rat': 'LTE', 'layer': 'NAS', 'direction': 'downlink',
+                'channel': 'ESM', 'name': 'accept'}}
+        metadata = {
+            '1': {'decoded': True, 'radio': {'bearers': [{'id': 1, 'psi': 1, 'qfi_add': [3]}],
+                 'groups': [{'group_id': 0, 'logical_channels': [{'drb': 1, 'lcid': 2}]}]}},
+            '2': {'decoded': True, 'radio': {'bearers': [{'id': 2, 'psi': 2, 'qfi_add': [3]}]}},
+            '3': {'decoded': False, 'radio': {}},
+            '4': {'decoded': True, 'psi': 1, 'qfis': [3]}}
+        link(records, metadata)
+        self.assertEqual(metadata['1']['bearer_chain'][0]['psi'], 1)
+        self.assertNotIn('bearer_chain', metadata['2'])
+        self.assertNotIn('bearer_chain', metadata['4'])
+
+
     def test_clock_domain_and_discontinuity(self):
         clocks = DECODER['CaptureClocks']()
         def row(t, tick, **kwargs):
@@ -953,6 +1035,63 @@ class SignalingDecodeTest(unittest.TestCase):
         self.assertEqual(reset['clock_epoch'], 1)
         self.assertEqual(reset['clock_status'], 'discontinuity')
         self.assertNotIn('modem_relative_us', reset)
+
+    def test_direct_nas_snapshot_is_only_a_whitelisted_status(self):
+        parse = DECODER['_parse_serving_system']
+        for label in ('PS','PS attach state'):
+            snap = parse("Registration state: 'registered'\n%s: 'attached'\n[0]: '5gnr'\nMCC: '999'" % label)
+            self.assertEqual(snap, {'registration':'registered','ps_attach':'attached','rat':'NR'})
+        self.assertEqual(parse("Registration state: 'bogus'\n[0]: 'lte'"), {})
+        with patch('subprocess.run',side_effect=OSError('not installed')):
+            self.assertEqual(DECODER['_nas_direct_sample'](),{})
+
+    def test_independent_nas_and_same_stamp_wds_history(self):
+        timeline = DECODER['NetworkTimeline']()
+        baseline = {'registered':True}
+        timeline.update('a',10,baseline,{}, {'registration':'registered'},1)
+        notes = {'history':[{'mono_us':15,'family':family,'status':'disconnected','reason':1,
+                             'verbose_type':2,'verbose_code':219} for family in (4,6)]}
+        timeline.update('a',20,baseline,notes,{'registration':'not-registered'},13)
+        self.assertFalse(timeline.update('a',25,baseline,notes,{}))
+        timeline.update('a',30,baseline,notes,{'registration':'registered'},26)
+        w = [e for e in timeline.events if e['source']=='wds_indication']
+        self.assertEqual([e['family'] for e in w],[4,6])
+        self.assertEqual(w[0]['verbose_text'],'低功耗或关机')
+        self.assertEqual([e['registration'] for e in timeline.events if e['source']=='nas_snapshot'],
+                         ['registered','not-registered','registered'])
+        timeline.update('b',40,baseline,notes)
+        self.assertEqual(len(timeline.events),1)
+
+    def test_pcapng_header_only_network_is_independent_json(self):
+        export = DECODER['export_pcapng']
+        event = dict(at_us=80000,source='wds_indication',family=6,status='disconnected')
+        pair = (dict(seq=25,diag_observed=True,recv_mono_us=92500,ts_us=1700000000000000),
+                {'network_events':[event]})
+        out = io.BytesIO()
+        with patch.dict(export.__globals__,_load_records_and_details=lambda *a,**k:[pair]):
+            self.assertEqual(export(__file__,out),1)
+        raw=out.getvalue(); pos=0; kinds=[]
+        while pos<len(raw):
+            typ,size=struct.unpack_from('<II',raw,pos); kinds.append(typ)
+            self.assertEqual(struct.unpack_from('<I',raw,pos+size-4)[0],size)
+            if typ==6:
+                iface,hi,lo,cap,orig=struct.unpack_from('<IIIII',raw,pos+8)
+                self.assertEqual(iface,1);self.assertEqual(cap,orig)
+                self.assertEqual((hi<<32)|lo,1700000000000000-12500)
+                self.assertIn(b'json',raw[pos+28:pos+28+cap]);self.assertIn(b'not OTA',raw[pos:pos+size])
+            pos+=size
+        self.assertEqual(kinds,[0x0a0d0d0a,1,1,6]);self.assertEqual(raw.count(b'status-observation='),1)
+
+    def test_offline_header_events_survive_json_and_pcapng_reexport(self):
+        event = dict(source='wds_indication',at_us=80000,family=6,status='disconnected',verbose_type=2,verbose_code=219)
+        q = dict(capture_id='saved', seq=25,log_id='B821',layer='RRC',rat='NR',diag_observed=True,
+                 recv_mono_us=92500,recv_mono_ms=92,ts_us=1700000000000000,network_events=[event])
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td,'offline.jsonl');p.write_text(json.dumps(q)+'\n')
+            out=io.StringIO();DECODER['export_decoded_jsonl'](p,out)
+            self.assertEqual(json.loads(out.getvalue())['network_events'][0]['verbose_text'],'低功耗或关机')
+            ng=io.BytesIO();self.assertEqual(DECODER['export_pcapng'](p,ng),1)
+            self.assertEqual(ng.getvalue().count(b'status-observation='),1)
 
     def test_provenance_candidate_requires_bidirectional_uniqueness(self):
         head = dict(capture_id='a', rat='NR', layer='NAS', direction='uplink', log_id='B80B',
