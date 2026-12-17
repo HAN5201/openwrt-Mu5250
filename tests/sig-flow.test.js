@@ -72,4 +72,13 @@ assert.deepEqual(timeline(precise.events,'seq').map(e=>e.seq),[1,2,4,4]);
 assert.deepEqual(timeline(precise.events,'NR:zlog / 0').map(e=>e.seq),[1]);
 assert.equal(timeline(precise.events,'NR:zlog / 1')[0].ms,2);
 assert.match(evidence({...header,candidate_parent_seq:4,candidate_name:'Registration request'}),/非正文匹配/);
+const netModel = buildFlow([{...header,network_events:[
+  {source:'state_sample',at_us:1008000,baseline:true,changes:{registered:true,wan_up:false,wds_session:'ready46',pci:0}},
+  {source:'wds_indication',at_us:1010000,status:'disconnected',family:4,reason:7}
+]}]);
+assert.equal(netModel.events.length,0);
+assert.equal(netModel.procedures.length,0);
+assert.deepEqual(netModel.network.map(n=>n.ms),[-1,1]);
+assert.match(netModel.network[0].label,/已注册.*PCI 0.*双栈.*WAN 未就绪/);
+assert.match(netModel.network[1].label,/已断开.*原因码 7/);
 console.log('Signal flow tests passed');

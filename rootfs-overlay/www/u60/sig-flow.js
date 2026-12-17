@@ -110,6 +110,21 @@ function procedures(events) {
   return result;
 }
 
+function networkLabel(event) {
+  if (event.source === 'wds_indication') {
+    const st = {connected:'已连接',disconnected:'已断开',suspended:'已挂起',authenticating:'认证中'};
+    return [`WDS 客户端 ${event.family} · ${st[event.status] || '未知状态'}`,
+      event.reason != null ? '原因码 ' + event.reason : '',
+      event.verbose_code != null ? `详细原因 ${event.verbose_type}/${event.verbose_code}` : ''].filter(Boolean).join(' · ');
+  }
+  const c = event.changes || {};
+  const ready = {ready4:'IPv4 句柄',ready6:'IPv6 句柄',ready46:'双栈句柄',ready:'已就绪',missing:'无会话文件',unknown:'状态未知'};
+  return [event.baseline ? '初始快照' : '状态变化', c.registered != null ? (c.registered ? 'NAS 已注册' : 'NAS 未注册') : '',
+    c.roaming != null ? (c.roaming ? '漫游' : '非漫游') : '', c.rat, c.pci != null ? 'PCI '+c.pci : '',
+    c.arfcn ? 'ARFCN '+c.arfcn : '', c.wds_session ? 'WDS · '+(ready[c.wds_session] || '未知') : '',
+    c.wan_up != null ? (c.wan_up ? 'WAN 就绪' : 'WAN 未就绪') : ''].filter(Boolean).join(' · ');
+}
+
 function buildFlow(items, status = {}) {
   const cid = status.capture_id || (items.find(r => r.capture_id) || {}).capture_id;
   const rows = items.filter(r => (!cid || r.capture_id === cid) && Number.isInteger(r.seq) && r.seq > 0);
@@ -196,7 +211,11 @@ function buildFlow(items, status = {}) {
       if (c.evidence === 'protected') counts.protected++;
     }
   }
-  return {events,procedures:procedures(events),rawCount:rows.length,hiddenHeaders,pending,total:status.count || rows.length,counts,status};
+  const network = rows.flatMap(r => (r.network_events || []).filter(n => Number.isSafeInteger(n.at_us)).map(n => ({
+    ms: origin == null ? null : (n.at_us-origin)/1000, label:networkLabel(n), indication:n.source==='wds_indication'
+  }))).sort((a,b)=>a.ms-b.ms);
+  const evicted = rows.reduce((n,r)=>n+(r.network_evicted || 0),0);
+  return {events,network,evicted,procedures:procedures(events),rawCount:rows.length,hiddenHeaders,pending,total:status.count || rows.length,counts,status};
 }
 
 // Presentation only. Never infer procedures from a mixture of clock domains.
@@ -219,6 +238,8 @@ function renderFlow(root, model, openDetail) {
 :is([data-darkmode="true"],[data-theme="dark"],.dark) .u60-p2-flow{--paper:#162237;--soft:#101a2d;--ink:#e8eefb;--dim:#a9bcd4;--line:#33445c;--accent:#8ebcff;--tint:#223d62;--good:#60dac1;--warn:#ffc080;--hint:#ccacff}
 .u60-p2-flow *{box-sizing:border-box;min-width:0;overflow-wrap:anywhere}
 .u60-p2-flow .fp-top{padding:14px;display:grid;gap:10px}
+.u60-p2-flow .fp-network{border-left:3px solid var(--good);padding:6px 10px;background:var(--soft);max-height:170px;overflow:auto}
+.u60-p2-flow .fp-network summary{font-weight:600;cursor:pointer;color:var(--good)}
 .u60-p2-flow .fp-bar,.u60-p2-flow .fp-meta,.u60-p2-flow .fp-tools{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap}
 .u60-p2-flow .fp-bar{justify-content:space-between}
 .u60-p2-flow .fp-dim,.u60-p2-flow .fp-meta{font-size:12px;color:var(--dim)}
@@ -371,6 +392,14 @@ function renderFlow(root, model, openDetail) {
     if (model.pending) notes.push('待解码 ' + model.pending);
     add(top, 'div', 'fp-dim', notes.join(' · '));
     const s = model.status || {}, c = model.counts;
+    if (model.network?.length) {
+      const net = add(top,'details','fp-network');
+      net.open = !state.networkClosed;
+      net.ontoggle = () => { if (root.contains(net)) state.networkClosed = !net.open; };
+      add(net,'summary','',`网络状态 · ${model.network.length} 条` + (model.evicted ? `（淘汰 ${model.evicted} 条）` : ''));
+      add(net,'div','fp-dim','主机相对时间，负值早于当前窗口。状态采样和 WDS 通知不是空口消息，不参与流程判定。');
+      for (const n of model.network) add(net,'div','',`${ms(n.ms)} · ${n.indication ? '通知' : '采样'} · ${n.label}`);
+    }
     if (c) add(top, 'div', 'fp-dim', `窗口已解码 ${c.decoded} · 截断或缺片 ${c.partial} · 内嵌无直接副本 ${c.embedded} · 内嵌密文 ${c.protected} · 仅头候选 ${c.candidates}`);
     if (s.scheduler_effective) {
       const sched = `调度 ${s.scheduler_effective} / ${s.scheduler_priority}` + (s.scheduler_set_rc > 0 ? `，申请失败 rc=${s.scheduler_set_rc}` : '');

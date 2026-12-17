@@ -379,7 +379,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261217-p3a';
+			script.src = '/u60/sig-flow.js?v=20261217-p3bc';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);

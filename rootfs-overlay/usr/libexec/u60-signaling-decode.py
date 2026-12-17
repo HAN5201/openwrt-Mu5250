@@ -1129,6 +1129,157 @@ def _observe_record_nas(capture_id, record):
             NAS_CRYPTO.observe_nas_bytes(capture_id, rat, embedded)
 
 
+# Passive observations from the current session owner only. A new WDS client
+# can report disconnected even when another client owns a working bearer.
+NETWORK_FILE = '/tmp/u60-signaling-network.json'
+STATUS_FILE = '/tmp/u60-signaling-status.json'
+STATE_FILE = '/tmp/u60-state.json'
+WDS_ENV = '/tmp/run/u60-5g.env'
+WDS_NOTE = '/tmp/run/u60-wds-indication.json'
+NETWORK_LIMIT = 128
+
+
+def _small_file(path, limit=65536):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > limit:
+            raise ValueError('invalid state file')
+        return f.read(limit + 1)
+
+
+def _small_json(path):
+    try:
+        obj = json.loads(_small_file(path))
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, OSError, RecursionError):
+        pass
+    return {}
+
+
+def _wds_ready(path):
+    try:
+        pairs = dict(row.split(b'=', 1) for row in _small_file(path, 8192).splitlines() if b'=' in row)
+    except FileNotFoundError:
+        return 'missing'
+    except (OSError, ValueError):
+        return 'unknown'
+    if pairs.get(b'READY') != b'1':
+        return 'unknown'
+    families = [i for i in ('4', '6') if re.fullmatch(rb'[1-9][0-9]{0,9}', pairs.get(b'PDH' + i.encode(), b''))]
+    return 'ready' + ''.join(families)
+
+
+def _network_sample(s, wds, now):
+    # u60-modemd's Serving System state is polled and debounced. WAN.up is
+    # interface readiness, not the modem's packet service status indication.
+    out = {'wds_session': wds}
+    if type(s.get('ts')) is not int or not 0 <= now - s['ts'] <= 15:
+        return out
+    modem, wan = s.get('modem'), s.get('wan')
+    if isinstance(modem, dict):
+        for k in ('registered', 'roaming'):
+            if type(modem.get(k)) is bool:
+                out[k] = modem[k]
+        if modem.get('registered') is True:
+            if modem.get('rat') in ('5G','4G','3G','2G','LTE','NR','5G NSA','5G SA'):
+                out['rat'] = modem['rat']
+            for k, maxval in (('pci', 1007), ('arfcn', 3279165)):
+                if type(modem.get(k)) is int and 0 <= modem[k] <= maxval and (k != 'arfcn' or modem[k]):
+                    out[k] = modem[k]
+    if isinstance(wan, dict) and type(wan.get('up')) is bool:
+        out['wan_up'] = wan['up']
+    return out
+
+
+class NetworkTimeline:
+    """Bounded, capture-scoped sidecar. Never insert pseudo-packets in the raw log."""
+    def __init__(self):
+        self.cid = None
+        self.events = []
+        self.last = {}
+        self.started = self.indication = self.dropped = 0
+
+    def update(self, cid, stamp, snapshot, note):
+        if self.cid != cid:
+            self.__init__()
+            self.cid = cid
+            self.started = stamp
+        initial = not self.events
+        changes = {k:v for k,v in snapshot.items() if self.last.get(k) != v}
+        self.last = dict(snapshot)
+        count = len(self.events)
+        t = note.get('mono_us')
+        if (type(t) is int and self.started <= t <= stamp and t > self.indication
+                and note.get('family') in (4,6) and note.get('status') in ('connected','disconnected','suspended','authenticating','unknown')):
+            self.indication = t
+            event = {'source':'wds_indication', 'at_us':t, 'family':note['family'], 'status':note['status']}
+            for k in ('reason','verbose_type','verbose_code'):
+                if type(note.get(k)) is int and note[k] != -1:
+                    event[k] = note[k]
+            self.events.append(event)
+        if changes:
+            self.events.append({'source':'state_sample','at_us':stamp,'baseline':initial,'changes':changes})
+        if len(self.events) == count:
+            return False
+        if len(self.events) > NETWORK_LIMIT:
+            self.dropped += len(self.events) - NETWORK_LIMIT
+            self.events = self.events[-NETWORK_LIMIT:]
+        return True
+
+    def poll(self):
+        status = _small_json(STATUS_FILE)
+        cid, pid = status.get('capture_id'), status.get('pid')
+        if not (status.get('running') and status.get('capture_ready') and isinstance(cid, str) and cid
+                and type(pid) is int and pid > 1 and os.path.isdir('/proc/%d' % pid)):
+            return False
+        state = _network_sample(_small_json(STATE_FILE), _wds_ready(WDS_ENV), int(time.time()))
+        note = _small_json(WDS_NOTE)
+        stamp = time.monotonic_ns() // 1000
+        if self.cid != cid:
+            saved = _small_json(NETWORK_FILE)
+            if saved.get('capture_id') == cid and isinstance(saved.get('events'), list):
+                self.__init__()
+                self.cid, self.started = cid, stamp
+                self.events = saved['events'][-NETWORK_LIMIT:]
+                self.dropped = int(saved.get('dropped') or 0)
+        if self.update(cid, stamp, state, note):
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile('w',dir=os.path.dirname(NETWORK_FILE),delete=False) as stream:
+                    tmp = stream.name
+                    json.dump({'capture_id':cid,'events':self.events,'dropped':self.dropped},stream)
+                os.replace(tmp, NETWORK_FILE)
+            finally:
+                if tmp and os.path.exists(tmp):
+                    os.unlink(tmp)
+        return True
+
+
+def _attach_network(path, records, metadata):
+    if path != CAPTURE_PATH or not records:
+        return
+    sample = _small_json(NETWORK_FILE)
+    cid = sample.get('capture_id')
+    if not cid or not isinstance(sample.get('events'), list):
+        return
+    times = sorted((_host_us(r), seq) for seq,r in records.items()
+                   if r.get('capture_id') == cid and _host_us(r) is not None)
+    if not times:
+        return
+    # Anchor to the next row only for serialization. Preserve actual observation
+    # time; a state observation never proves the content of that row.
+    from bisect import bisect_left
+    for event in sample['events'][-NETWORK_LIMIT:]:
+        if not isinstance(event, dict) or type(event.get('at_us')) is not int:
+            continue
+        i = min(len(times)-1,bisect_left(times, (event['at_us'],)))
+        metadata[str(times[i][1])].setdefault('network_events', []).append(event)
+    if sample.get('dropped'):
+        metadata[str(times[0][1])]['network_evicted'] = sample['dropped']
+
+
 def _host_us(record, stem='recv_mono'):
     us = record.get(stem + '_us')
     if type(us) is int and us >= 0:
@@ -1820,6 +1971,7 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
             item.update(clock, capture_id=record['capture_id'])
             scoped[seq] = record
     _link_observations(scoped, metadata)
+    _attach_network(path, scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
             'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
@@ -2040,7 +2192,18 @@ def serve_connections(server):
             lane.submit(1, decoder_module, prewarm, PREWARM_MODULES[prewarm])
         server.settimeout(1.0)
         last_active = time.monotonic()
+        network = NetworkTimeline()
+        next_sample = 0
         while time.monotonic() - last_active < WORKER_IDLE_SEC:
+            now = time.monotonic()
+            if now >= next_sample:
+                next_sample = now + 1.0
+                try:
+                    if network.poll():
+                        last_active = now
+                except (OSError, ValueError, TypeError):
+                    # Supplemental evidence must not take down the decoder.
+                    pass
             try:
                 conn, _ = server.accept()
             except socket.timeout:
@@ -2223,6 +2386,7 @@ def _load_records_and_details(path, decode_details=True):
                 item.update(with_nas_hint(r, item, path=path))
         _link_embedded(contexts, snapshot, metadata)
         _link_observations(by_seq, metadata)
+        _attach_network(path, by_seq, metadata)
     return pairs
 
 
@@ -2233,7 +2397,7 @@ def export_decoded_jsonl(path, out_stream):
         out = dict(record)
         out['schema_version'] = 3
         out.setdefault('source', 'diag_secure' if record.get('diag_observed') else 'zlog')
-        for stale in ('inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
+        for stale in ('network_events', 'network_evicted', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas',
                       'parent_seq', 'inner_seq', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
                       'observation_link', 'hint_evidence', 'clock_domain', 'clock_epoch', 'qxdm_backstep',
                       'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us'):
@@ -2253,7 +2417,7 @@ def export_decoded_jsonl(path, out_stream):
             'embedded_nas', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
             'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
-            'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
+            'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
             'observation_link', 'host_precision', 'qxdm_valid', 'clock_status', 'clock_domain', 'clock_epoch',
             'qxdm_backstep', 'modem_relative_us', 'modem_est_mono_us', 'clock_spread_us', 'clock_tick_us',
         ):
@@ -2370,6 +2534,8 @@ def _format_pcapng_comment(record, detail):
     name = det.get('name') or record.get('name')
     if name:
         parts.append(str(name))
+    for event in det.get('network_events', []):
+        parts.append('status-observation=' + json.dumps(event, separators=(',', ':')))
     parts.append('source=' + str(record.get('source') or 'zlog'))
     parts.append('time=' + ('host-us' if type(record.get('ts_us')) is int else 'host-ms'))
     for field in ('evidence', 'hint_evidence', 'rrc_tx', 'parent_seq', 'inner_seq', 'inference_seq',
@@ -2404,7 +2570,7 @@ def _format_pcapng_comment(record, detail):
             cap_bits.append('NR频段:' + ','.join('n%d' % b for b in det['ue_nr_bands']))
         if cap_bits:
             parts.append(' '.join(cap_bits))
-    return ' | '.join(parts)
+    return ' | '.join(parts)[:15000]
 
 
 def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment):

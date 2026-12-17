@@ -119,17 +119,41 @@ static void garray_to_ipv6_str(GArray *arr, gchar out[INET6_ADDRSTRLEN])
     inet_ntop(AF_INET6, &in6, out, INET6_ADDRSTRLEN);
 }
 
+/* Latest indication, not a transport or a lossless queue. Observe the WDS
+ * client that owns the call. Never put addresses, handles or APNs here. */
+static void publish_wds_note(QmiClientWds *client, QmiIndicationWdsPacketServiceStatusOutput *output,
+                             AppCtx *ctx, QmiWdsConnectionStatus status)
+{
+    if (!ctx->state_file || strcmp(ctx->state_file, "/tmp/run/u60-5g.env") != 0)
+        return;
+    const char *state = status == QMI_WDS_CONNECTION_STATUS_CONNECTED ? "connected" :
+        status == QMI_WDS_CONNECTION_STATUS_DISCONNECTED ? "disconnected" :
+        status == QMI_WDS_CONNECTION_STATUS_SUSPENDED ? "suspended" :
+        status == QMI_WDS_CONNECTION_STATUS_AUTHENTICATING ? "authenticating" : "unknown";
+    QmiWdsCallEndReason reason;
+    QmiWdsVerboseCallEndReasonType kind;
+    gint16 code;
+    gboolean has_reason = qmi_indication_wds_packet_service_status_output_get_call_end_reason(output, &reason, NULL);
+    gboolean verbose = qmi_indication_wds_packet_service_status_output_get_verbose_call_end_reason(output, &kind, &code, NULL);
+    gchar buf[256];
+    g_snprintf(buf, sizeof(buf), "{\"mono_us\":%" G_GINT64_FORMAT ",\"family\":%d,\"status\":\"%s\","
+               "\"reason\":%d,\"verbose_type\":%d,\"verbose_code\":%d}\n",
+               g_get_monotonic_time(), client == ctx->wds6 ? 6 : 4, state,
+               has_reason ? (int)reason : -1, verbose ? (int)kind : -1, verbose ? (int)code : -1);
+    (void)g_file_set_contents("/tmp/run/u60-wds-indication.json", buf, -1, NULL);
+}
+
 static void on_packet_service_status(QmiClientWds *client,
                                      QmiIndicationWdsPacketServiceStatusOutput *output,
                                      AppCtx *ctx)
 {
-    (void)client;
     QmiWdsConnectionStatus status;
     gboolean reconf = FALSE;
     if (ctx->shutting_down)
         return;
     if (qmi_indication_wds_packet_service_status_output_get_connection_status(
             output, &status, &reconf, NULL)) {
+        publish_wds_note(client, output, ctx, status);
         if (status == QMI_WDS_CONNECTION_STATUS_DISCONNECTED) {
             g_printerr("u60-qmi-wwan: modem reported session disconnected, exiting for reconnect\n");
             start_teardown(ctx, 2);

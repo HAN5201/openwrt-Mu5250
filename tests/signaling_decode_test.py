@@ -793,6 +793,48 @@ class SignalingDecodeTest(unittest.TestCase):
                 self.assertEqual(meta25["inference_seq"], 24)
                 self.assertEqual(meta25["inference_delay_ms"], 1)
 
+    def test_network_snapshot_is_whitelisted_and_stale_is_unknown(self):
+        raw = dict(ts=100,modem=dict(registered=True,rat='5G',pci=0,arfcn=400000,imsi='do-not-export'),
+                   wan=dict(up=False,ipv4='do-not-export'),proxy=dict(secret='do-not-export'))
+        result = DECODER['_network_sample'](raw,'ready46',101)
+        self.assertEqual(result,dict(registered=True,rat='5G',pci=0,arfcn=400000,wan_up=False,wds_session='ready46'))
+        self.assertEqual(DECODER['_network_sample'](raw,'missing',120),dict(wds_session='missing'))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td,'state')
+            self.assertEqual(DECODER['_wds_ready'](path),'missing')
+            path.write_text('READY=1\nPDH4=3\nPDH6=0\nAPN=private\n')
+            self.assertEqual(DECODER['_wds_ready'](path),'ready4')
+
+    def test_network_changes_stay_separate_and_bounded(self):
+        clock = DECODER['NetworkTimeline']()
+        status = {'registered':True,'wds_session':'ready46'}
+        stale = {'mono_us':10,'status':'disconnected','family':4}
+        self.assertTrue(clock.update('a',11,status,stale))
+        self.assertFalse(clock.update('a',14,status,stale))
+        self.assertEqual(len(clock.events),1)
+        self.assertTrue(clock.events[0]['baseline'])
+        clock.update('a',20,status,dict(stale,mono_us=19,reason=1,verbose_code=-1,ipv4='private'))
+        self.assertEqual(clock.events[-1],dict(at_us=19,source='wds_indication',status='disconnected',family=4,reason=1))
+        for i in range(140):
+            clock.update('a',i+21,dict(registered=bool(i%2)),{})
+        self.assertEqual(len(clock.events),128)
+        self.assertGreater(clock.dropped,0)
+        clock.update('b',200,{'wan_up':True},stale)
+        self.assertEqual(len(clock.events),1)
+        self.assertEqual(clock.dropped,0)
+
+    def test_network_export_preserves_event_time_and_scope(self):
+        attach = DECODER['_attach_network']
+        saved = {'capture_id':'a','events':[{'at_us':25,'source':'state_sample','changes':{'registered':True}}]}
+        rows = {1:dict(capture_id='a',recv_mono_us=10),2:dict(capture_id='b',recv_mono_us=26),3:dict(capture_id='a',recv_mono_us=30)}
+        meta = {str(n):{} for n in rows}
+        with patch.dict(attach.__globals__,_small_json=lambda path:saved):
+            attach('offline.jsonl',rows,meta)
+            self.assertTrue(all(not m for m in meta.values()))
+            attach(DECODER['CAPTURE_PATH'],rows,meta)
+            self.assertEqual(meta['3']['network_events'][0]['at_us'],25)
+            self.assertFalse(meta['2'])
+
     def test_clock_domain_and_discontinuity(self):
         clocks = DECODER['CaptureClocks']()
         def row(t, tick, **kwargs):
