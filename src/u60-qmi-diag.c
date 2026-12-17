@@ -4662,6 +4662,11 @@ typedef struct {
     unsigned long long output_bytes;
     unsigned count, max_records, diag_observed, diag_queue_dropped;
     unsigned diag_callbacks, diag_valid_frames, diag_pending, diag_ambiguous;
+    unsigned b821_pairs, b821_200, nonpcch_pairs, nonpcch_200, b821_back, zlog_back;
+    uint64_t prev_z_ts, prev_rrc_ts, prev_rrc_us;
+    bool prev_nonpcch;
+    atomic_bool sched_published;
+    int set_rc, get_rc, policy, priority;
     bool diag_enabled, diag_shutdown_timeout;
     bool diag_mask_raw_sent, diag_mask_hdlc_sent;
     int diag_mask_raw_rc, diag_mask_hdlc_rc;
@@ -4723,6 +4728,30 @@ static bool sig_write_can_continue(SigCapture *cap, enum SigWriteResult status,
     return false;
 }
 
+/* Only one writer. Acquire/release protects the once-only scheduler snapshot. */
+static void sig_check_scheduler(SigCapture *cap, bool requested) {
+    struct sched_param sp = {.sched_priority = 10};
+    cap->set_rc = requested ? pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) : -1;
+    cap->get_rc = pthread_getschedparam(pthread_self(), &cap->policy, &sp);
+    cap->priority = cap->get_rc ? -1 : sp.sched_priority;
+    atomic_store_explicit(&cap->sched_published, true, memory_order_release);
+}
+
+static void sig_clock_status(FILE *fp, const SigCapture *cap) {
+    if (atomic_load_explicit(&cap->sched_published, memory_order_acquire)) {
+        const char *policy = cap->get_rc ? "unknown" : cap->policy == SCHED_FIFO ? "SCHED_FIFO" :
+            cap->policy == SCHED_RR ? "SCHED_RR" : cap->policy == SCHED_OTHER ? "SCHED_OTHER" : "other";
+        fprintf(fp, ",\"scheduler_requested\":\"%s\",\"scheduler_requested_priority\":%d,"
+                    "\"scheduler_effective\":\"%s\",\"scheduler_priority\":%d,"
+                    "\"scheduler_set_rc\":%d,\"scheduler_get_rc\":%d",
+                cap->set_rc < 0 ? "none" : "SCHED_FIFO", cap->set_rc < 0 ? 0 : 10,
+                policy, cap->priority, cap->set_rc, cap->get_rc);
+    }
+    fprintf(fp, ",\"b821_pairs\":%u,\"b821_cadence_200ms\":%u,\"b821_non_pcch_pairs\":%u,"
+                "\"b821_non_pcch_cadence_200ms\":%u,\"b821_qxdm_backsteps\":%u,\"zlog_qxdm_backsteps\":%u",
+            cap->b821_pairs, cap->b821_200, cap->nonpcch_pairs, cap->nonpcch_200, cap->b821_back, cap->zlog_back);
+}
+
 static bool sig_write_status(const SigCapture *cap, const char *path, bool running, time_t started, int duration,
                              unsigned count, unsigned fragments, unsigned errors,
                              unsigned truncated_errors,
@@ -4755,6 +4784,7 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
             cap->dci_enabled ? "true" : "false", cap->dci_records, cap->ring_dropped,
             cap->zlog_matched, cap->zlog_missed);
     sig_metrics_json(fp, cap->metrics);
+    sig_clock_status(fp, cap);
 #ifdef SIG_ENABLE_DIAG_AUX
     fprintf(fp, ",\"diag_observed\":%u,\"diag_queue_dropped\":%u,\"diag_callbacks\":%u,\"diag_valid_frames\":%u,"
                 "\"diag_pending\":%u,\"diag_enabled\":%s,\"diag_shutdown_timeout\":%s",
@@ -4972,7 +5002,7 @@ typedef struct {
     uint16_t decl_len;
     uint64_t qxdm_ts;
     uint64_t recv_mono_ms;
-    uint64_t wall_ms;
+    uint64_t recv_mono_us, wall_us;
     size_t len;
     uint8_t data[SIG_ZLOG_MAX];
     uint8_t *heap_data;
@@ -5019,9 +5049,9 @@ static void sig_ring_destroy(SigRawRing *r) {
     pthread_mutex_destroy(&r->lock);
 }
 
-static bool sig_ring_push(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_t log_id,
-                          uint16_t decl_len, uint64_t qxdm_ts, uint64_t recv_mono_ms,
-                          uint64_t wall_ms, const uint8_t *raw, size_t len) {
+static bool sig_ring_push_us(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_t log_id,
+                          uint16_t decl_len, uint64_t qxdm_ts, uint64_t recv_mono_us,
+                          uint64_t wall_us, const uint8_t *raw, size_t len) {
     if (!r || !r->slots || len > 65535u) return false;
     uint8_t *heap_buf = NULL;
     if (raw && len > SIG_ZLOG_MAX) {
@@ -5054,8 +5084,9 @@ static bool sig_ring_push(SigRawRing *r, uint8_t kind, uint8_t log_type, uint16_
     slot->log_id = log_id;
     slot->decl_len = decl_len;
     slot->qxdm_ts = qxdm_ts;
-    slot->recv_mono_ms = recv_mono_ms;
-    slot->wall_ms = wall_ms;
+    slot->recv_mono_ms = recv_mono_us / 1000;
+    slot->recv_mono_us = recv_mono_us;
+    slot->wall_us = wall_us;
     slot->len = len;
     if (raw && len > 0) {
         if (heap_buf) slot->heap_data = heap_buf;
@@ -5222,9 +5253,9 @@ static void sig_dci_log_cb(unsigned char *buf, int len) {
         if (!dup) {
             struct timespec rt;
             clock_gettime(CLOCK_REALTIME, &rt);
-            uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-            sig_ring_push(ring, SIG_SLOT_DCI_RECORD, 0, log_id, 0, qts,
-                          monotonic_ms(), wall_ms, raw, item_len);
+            uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+            sig_ring_push_us(ring, SIG_SLOT_DCI_RECORD, 0, log_id, 0, qts,
+                          sig_mono_us(), wall_us, raw, item_len);
         }
         p += adv;
         rem -= adv;
@@ -5312,7 +5343,7 @@ static void sig_dci_stop(SigDciCtx *ctx) {
 typedef struct {
     uint16_t log_id, item_len;
     uint32_t diag_seq;
-    uint64_t mono_ms, wall_ms;
+    uint64_t mono_ms, wall_us, mono_us;
 } SigDiagObservation;
 
 typedef struct {
@@ -5399,7 +5430,8 @@ static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t i
     }
     struct timespec rt;
     clock_gettime(CLOCK_REALTIME, &rt);
-    uint64_t now_mono = monotonic_ms();
+    uint64_t mono_us = sig_mono_us();
+    uint64_t now_mono = mono_us / 1000;
     atomic_store(&ctx->hint_log_id, log_id);
     atomic_fetch_add(&ctx->epoch, 1);
     if (log_id != 0xB800 && (log_id >> 8) == 0xB8) {
@@ -5413,7 +5445,7 @@ static void sig_diag_aux_enqueue(SigDiagAuxCtx *ctx, uint16_t log_id, uint16_t i
         return;
     }
     SigDiagObservation observation = { log_id, item_len, diag_seq, now_mono,
-        (uint64_t)rt.tv_sec * 1000 + (uint64_t)rt.tv_nsec / 1000000 };
+        (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000, mono_us };
     ctx->queued[(ctx->head + ctx->count) % SIG_DIAG_QUEUE_CAP] = observation;
     ctx->count++;
 
@@ -5483,14 +5515,15 @@ static enum SigWriteResult sig_diag_write_observation(SigCapture *cap, FILE *out
     const char *family = sig_diag_aux_layer(item->log_id);
     const char *rat = ((item->log_id >> 8) == 0xB0) ? "LTE" : "NR";
     bool rrc = (item->log_id == 0xB821 || item->log_id == 0xB0C0);
-    char line[704];
+    char line[864];
     int n = snprintf(line, sizeof(line),
         "{\"capture_id\":\"%s\",\"recv_mono_ms\":%llu,\"ts_ms\":%llu,"
-        "\"seq\":%u,\"qxdm_ts\":\"0000000000000000\",\"log_id\":\"%04X\",\"log_type\":0,\"rat\":\"%s\","
+        "\"recv_mono_us\":%llu,\"ts_us\":%llu,\"qxdm_valid\":false,\"seq\":%u,\"qxdm_ts\":\"0000000000000000\",\"log_id\":\"%04X\",\"log_type\":0,\"rat\":\"%s\","
         "\"layer\":\"%s\",\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"DIAG 观测（内容未知）\","
         "\"source\":\"diag_secure\",\"opaque\":true,\"diag_observed\":true%s,\"diag_seq\":%u,"
         "\"diag_item_len\":%u,\"length\":0,\"record_len\":0,\"payload_hex\":\"\",\"raw_hex\":\"\"}\n",
-        cap->id, (unsigned long long)item->mono_ms, (unsigned long long)item->wall_ms,
+        cap->id, (unsigned long long)item->mono_ms, (unsigned long long)(item->wall_us / 1000),
+        (unsigned long long)item->mono_us, (unsigned long long)item->wall_us,
         cap->count + 1, item->log_id, rat, rrc ? "RRC" : "NAS", dir, rrc ? "UNKNOWN" : family,
         mark_dropped ? ",\"dropped_in_zlog\":true" : "",
         item->diag_seq, item->item_len);
@@ -5553,9 +5586,9 @@ static void sig_diag_aux_handle_pkt(SigDiagAuxCtx *ctx, const uint8_t *f, size_t
             if (ctx->ring && !atomic_load(&ctx->ring->stop) && !atomic_load(&ctx->ring->consumer_failed)) {
                 struct timespec rt;
                 clock_gettime(CLOCK_REALTIME, &rt);
-                uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-                sig_ring_push(ctx->ring, SIG_SLOT_AUX_RECORD, 0, log_id, 0, qts,
-                              monotonic_ms(), wall_ms, raw, item_len);
+                uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+                sig_ring_push_us(ctx->ring, SIG_SLOT_AUX_RECORD, 0, log_id, 0, qts,
+                              sig_mono_us(), wall_us, raw, item_len);
                 sig_wake_signal(ctx->wake, false);
             } else {
                 sig_diag_aux_enqueue(ctx, log_id, item_len, get_le32(raw + 4));
@@ -6019,6 +6052,30 @@ static void sig_expire_pending(SigMatcher *m, SigConsumerCtx *c, bool flush,
     c->cap->diag_pending += (unsigned)kept;
 }
 #endif
+/* Consumer-only: count received ZLOG bodies, not DIAG placeholders or DCI.
+ * A raw clock backstep is evidence about order, not a packet-loss counter. */
+static void sig_note_clock(SigCapture *c, const SigRawSlot *s, const char *channel) {
+    if (s->kind != SIG_SLOT_ZLOG_RECORD) return;
+    if (s->qxdm_ts && c->prev_z_ts > s->qxdm_ts) c->zlog_back++;
+    c->prev_z_ts = s->qxdm_ts;
+    if (s->log_id != 0xB821) return;
+    bool nonpcch = channel && strcmp(channel, "PCCH") != 0 && strcmp(channel, "UNKNOWN") != 0;
+    if (s->qxdm_ts && c->prev_rrc_ts > s->qxdm_ts) c->b821_back++;
+    if (c->prev_rrc_us && s->recv_mono_us >= c->prev_rrc_us) {
+        uint64_t dt = s->recv_mono_us - c->prev_rrc_us;
+        bool near = dt >= 198000 && dt <= 202000;
+        c->b821_pairs++;
+        c->b821_200 += near;
+        if (nonpcch && c->prev_nonpcch) {
+            c->nonpcch_pairs++;
+            c->nonpcch_200 += near;
+        }
+    }
+    c->prev_rrc_ts = s->qxdm_ts;
+    c->prev_rrc_us = s->recv_mono_us;
+    c->prev_nonpcch = nonpcch;
+}
+
 static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigAssembler *lte_asm,
                                    const SigPair *pair,
                                    const SigRawSlot *slot, const char **stop_reason) {
@@ -6062,6 +6119,7 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     } else {
         sig_parse_nas(src, raw, rlen, &p);
     }
+    sig_note_clock(c->cap, slot, p.channel);
     if (!p.emit) {
         c->fragments++;
         return true;
@@ -6088,10 +6146,13 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
                     "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
                     "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
             c->cap->id, (unsigned long long)slot->recv_mono_ms, c->cap->count + 1,
-            (unsigned long long)slot->wall_ms, (unsigned long long)slot->qxdm_ts,
+            (unsigned long long)(slot->wall_us / 1000), (unsigned long long)slot->qxdm_ts,
             src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
             p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
     sig_hex_json(record, p.payload, p.payload_len);
+    fprintf(record, ",\"recv_mono_us\":%llu,\"ts_us\":%llu,\"qxdm_valid\":%s",
+            (unsigned long long)slot->recv_mono_us, (unsigned long long)slot->wall_us,
+            slot->qxdm_ts ? "true" : "false");
     if (slot->kind == SIG_SLOT_DCI_RECORD)
         fprintf(record, ",\"source\":\"diag_dci\"");
     else if (slot->kind == SIG_SLOT_AUX_RECORD)
@@ -6660,12 +6721,7 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
         }
     }
 
-    if (consumer_started && arm_count > 0) {
-        struct sched_param sp;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = 10;
-        (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-    }
+    if (consumer_started) sig_check_scheduler(&cap, arm_count > 0);
 
     bool next_woken_ambr = false;
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -6728,8 +6784,8 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
                     error_keys[next_error_key].length = length;
                     error_keys[next_error_key].ts = ts;
                     next_error_key = (next_error_key + 1) % (sizeof(error_keys) / sizeof(error_keys[0]));
-                    sig_ring_push(&ring, SIG_SLOT_TRUNC_ERR, loop_queries[i].type, id, length,
-                                  ts, recv_mono_ms, 0, NULL, 0);
+                    sig_ring_push_us(&ring, SIG_SLOT_TRUNC_ERR, loop_queries[i].type, id, length,
+                                  ts, query_end, 0, NULL, 0);
                 }
                 continue;
             }
@@ -6757,9 +6813,9 @@ static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_j
             }
             struct timespec rt;
             clock_gettime(CLOCK_REALTIME, &rt);
-            uint64_t wall_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-            sig_ring_push(&ring, SIG_SLOT_ZLOG_RECORD, src->log_type, actual_id, 0, qxdm_ts,
-                          recv_mono_ms, wall_ms, raw, rlen);
+            uint64_t wall_us = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+            sig_ring_push_us(&ring, SIG_SLOT_ZLOG_RECORD, src->log_type, actual_id, 0, qxdm_ts,
+                          query_end, wall_us, raw, rlen);
         }
 
         if (fresh) last_fresh_mono = monotonic_ms();
