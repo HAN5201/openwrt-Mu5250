@@ -3531,9 +3531,59 @@ static void sip_open_sockets_locked(void) {
     if (g_rtp_fd < 0) g_rtp_fd = bind_udp_dualstack(g_cfg.rtp_port);
 }
 
+/* One active call. Keep the two INVITE directions separate: the peer
+ * may re-INVITE even when we originated the dialog. All under g_lock. */
+static char g_local_invite_via[160];
+static char g_invite_ack[1536];
+static int g_ack_code;
+static uint64_t g_ack_expires;
+static struct {
+    char reply[2048], via[320], from[256], to[320];
+    uint32_t seq;
+    uint64_t next, expires;
+    unsigned delay_ms;
+} g_invite_ok;
+
+static void sip_reset_invites(void) {
+    g_local_invite_via[0] = g_invite_ack[0] = '\0';
+    memset(&g_invite_ok, 0, sizeof(g_invite_ok));
+}
+
+static bool sip_cseq(const char *s, const char *method, uint32_t *seq) {
+    if (!isdigit((unsigned char)*s)) return false;
+    char *end;
+    unsigned long value = strtoul(s, &end, 10);
+    if (value > 0x7fffffffUL || (*end != ' ' && *end != '\t')) return false;
+    end += strspn(end, " \t");
+    size_t n = strlen(method);
+    if (strncmp(end, method, n)) return false;
+    end += n;
+    if (end[strspn(end, " \t")]) return false;
+    *seq = (uint32_t)value;
+    return true;
+}
+
+static bool sip_same_param(const char *a, const char *b, const char *key) {
+    a = strcasestr(a, key);
+    b = strcasestr(b, key);
+    if (!a || !b) return false;
+    a += strlen(key);
+    b += strlen(key);
+    size_t n = strcspn(a, ";, \t");
+    return n && n == strcspn(b, ";, \t") && !strncmp(a, b, n);
+}
+
+static bool sip_same_via(const char *a, const char *b) {
+    /* Ignore received/rport decoration, compare sent-by and case-sensitive branch. */
+    size_t n = strcspn(a, ";,");
+    return n && n == strcspn(b, ";,") && !strncasecmp(a, b, n) &&
+           sip_same_param(a, b, ";branch=");
+}
+
 static void sip_close_sockets_locked(void) {
     if (g_sip_fd >= 0) { close(g_sip_fd); g_sip_fd = -1; }
     if (g_rtp_fd >= 0) { close(g_rtp_fd); g_rtp_fd = -1; }
+    sip_reset_invites();
     g_sip_reg_exp = 0;
     g_sip_reg_alen = 0;
     g_sip_dlg = SIP_DLG_NONE;
@@ -3778,6 +3828,20 @@ static void sip_send_raw(const struct sockaddr_storage *dst, socklen_t dlen, con
     sendto(g_sip_fd, pkt, strlen(pkt), MSG_DONTWAIT, (const struct sockaddr *)dst, dlen);
 }
 
+/* RFC 3261 13.3.1.4: a provisional response stops INVITE retransmissions,
+ * so a lost final response needs its own timer. Do not operate the modem. */
+static void sip_retry_ok_locked(uint64_t now) {
+    if (!g_invite_ok.next) return;
+    if (g_sip_dlg != SIP_DLG_ACTIVE || now >= g_invite_ok.expires) {
+        g_invite_ok.next = 0;
+        return;
+    }
+    if (now < g_invite_ok.next) return;
+    sip_send_raw(&g_sip_dlg_addr, g_sip_dlg_alen, g_invite_ok.reply);
+    if (g_invite_ok.delay_ms < 4000) g_invite_ok.delay_ms *= 2;
+    g_invite_ok.next = now + g_invite_ok.delay_ms;
+}
+
 static void sip_send_response_locked(const struct sockaddr_storage *dst, socklen_t dlen,
                                      int code, const char *reason,
                                      const char *via, const char *from, const char *to,
@@ -3812,6 +3876,18 @@ static void sip_send_response_locked(const struct sockaddr_storage *dst, socklen
         blen ? "Content-Type: application/sdp\r\n" : "",
         blen,
         sdp_body ? sdp_body : "");
+    uint32_t seq;
+    if (code == 200 && sdp_body && sip_cseq(cseq, "INVITE", &seq)) {
+        uint64_t now = mono_ms();
+        g_invite_ok.seq = seq;
+        snprintf(g_invite_ok.reply, sizeof(g_invite_ok.reply), "%s", pkt);
+        snprintf(g_invite_ok.via, sizeof(g_invite_ok.via), "%s", via);
+        snprintf(g_invite_ok.from, sizeof(g_invite_ok.from), "%s", from);
+        snprintf(g_invite_ok.to, sizeof(g_invite_ok.to), "%s", to);
+        g_invite_ok.delay_ms = 500;
+        g_invite_ok.next = now + 500;
+        g_invite_ok.expires = now + 32000;
+    }
     sip_send_raw(dst, dlen, pkt);
 }
 
@@ -3858,6 +3934,7 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
         snprintf(lhost, sizeof(lhost), v6 ? "[%s]" : "%s", lip);
         snprintf(rhost, sizeof(rhost), strchr(rip, ':') ? "[%s]" : "%s", rip);
 
+        sip_reset_invites();
         char cid_rand[24];
         gen_random_alnum(cid_rand, 20);
         snprintf(g_sip_callid, sizeof(g_sip_callid), "%s@%s", cid_rand, lhost);
@@ -3873,13 +3950,15 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
 
         char sdp[512], pkt[2048], branch[24];
         gen_random_alnum(branch, 14);
+        snprintf(g_local_invite_via, sizeof(g_local_invite_via),
+                 "SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport", lhost, g_cfg.sip_port, branch);
         g_rtp_pt = 9;
         g_rtp_marker_next = true;
         rtp_rx_reset();
         build_local_sdp_locked(&g_sip_dlg_addr, g_sip_dlg_alen, sdp, sizeof(sdp));
         snprintf(pkt, sizeof(pkt),
             "INVITE %s SIP/2.0\r\n"
-            "Via: SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport\r\n"
+            "Via: %s\r\n"
             "Max-Forwards: 70\r\n"
             "From: %s\r\n"
             "To: %s\r\n"
@@ -3889,7 +3968,7 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
             "Content-Type: application/sdp\r\n"
             "Content-Length: %zu\r\n\r\n"
             "%s",
-            g_sip_remote_uri, lhost, g_cfg.sip_port, branch,
+            g_sip_remote_uri, g_local_invite_via,
             g_sip_from_hdr, g_sip_to_hdr,
             g_sip_callid,
             g_sip_cseq_num,
@@ -3909,11 +3988,16 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
         snprintf(lhost, sizeof(lhost), v6 ? "[%s]" : "%s", lip);
         gen_random_alnum(branch, 14);
 
-        const char *m = (g_sip_dlg == SIP_DLG_UAC_RINGING) ? "CANCEL" : "BYE";
-        uint32_t cs = (g_sip_dlg == SIP_DLG_UAC_RINGING) ? g_sip_cseq_num : (++g_sip_cseq_num);
+        bool cancel = g_sip_dlg == SIP_DLG_UAC_RINGING;
+        bool local_origin = g_local_invite_via[0] != 0;
+        const char *m = cancel ? "CANCEL" : "BYE";
+        char bye_via[160];
+        snprintf(bye_via, sizeof(bye_via), "SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport",
+                 lhost, g_cfg.sip_port, branch);
+        uint32_t cs = cancel ? g_sip_cseq_num : (++g_sip_cseq_num);
         snprintf(pkt, sizeof(pkt),
             "%s %s SIP/2.0\r\n"
-            "Via: SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport\r\n"
+            "Via: %s\r\n"
             "Max-Forwards: 70\r\n"
             "From: %s\r\n"
             "To: %s\r\n"
@@ -3921,9 +4005,10 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
             "CSeq: %u %s\r\n"
             "Content-Length: 0\r\n\r\n",
             m, g_sip_remote_uri[0] ? g_sip_remote_uri : "sip:client@lan",
-            lhost, g_cfg.sip_port, branch,
-            g_sip_from_hdr, g_sip_to_hdr,
-            strchr(g_sip_callid, '@') ? g_sip_callid : g_sip_callid,
+            cancel ? g_local_invite_via : bye_via,
+            local_origin ? g_sip_from_hdr : g_sip_to_hdr,
+            local_origin ? g_sip_to_hdr : g_sip_from_hdr,
+            g_sip_callid,
             cs, m);
         sip_send_raw(&g_sip_dlg_addr, g_sip_dlg_alen, pkt);
         g_sip_dlg = SIP_DLG_NONE;
@@ -3941,7 +4026,7 @@ static void sip_on_readable(void) {
     buf[n] = '\0';
 
     pthread_mutex_lock(&g_lock);
-    char via_raw[200], from_h[160], to_h[160], callid[96], cseq[64];
+    char via_raw[200], from_h[160], to_h[160], callid[128], cseq[64];
     sip_get_hdr(buf, "Via", "v", via_raw, sizeof(via_raw));
     sip_get_hdr(buf, "From", "f", from_h, sizeof(from_h));
     sip_get_hdr(buf, "To", "t", to_h, sizeof(to_h));
@@ -3964,40 +4049,54 @@ static void sip_on_readable(void) {
     /* Handle SIP Responses (for UAC leg: incoming cellular call ringing SIP phone) */
     if (strncmp(buf, "SIP/2.0 ", 8) == 0) {
         int code = atoi(buf + 8);
-        if (g_sip_dlg == SIP_DLG_UAC_RINGING &&
-            g_sip_callid[0] != '\0' && strcmp(callid, g_sip_callid) == 0 &&
-            sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
-            if (code >= 200 && code < 300) {
-                parse_remote_sdp_locked(body, &from, flen);
+        uint32_t seq;
+        if (g_local_invite_via[0] && g_sip_callid[0] && !strcmp(callid, g_sip_callid) &&
+            sockaddr_same_ip(&from, &g_sip_dlg_addr) && sip_same_via(via_raw, g_local_invite_via) &&
+            sip_cseq(cseq, "INVITE", &seq) && seq == g_sip_cseq_num) {
+            if (g_invite_ack[0] && code == g_ack_code && mono_ms() < g_ack_expires &&
+                sip_same_param(to_h, g_sip_to_hdr, ";tag=")) {
+                /* Lost ACK. Never reapply SDP or answer/reject the modem twice. */
+                sip_send_raw(&from, flen, g_invite_ack);
+            } else if (g_sip_dlg == SIP_DLG_UAC_RINGING && code >= 200 && code < 700) {
                 if (to_h[0]) snprintf(g_sip_to_hdr, sizeof(g_sip_to_hdr), "%s", to_h);
-                /* Send ACK */
-                char lip[64], lhost[72], branch[24], ack[1024];
-                bool v6 = false;
-                discover_local_ip_for_peer(&from, flen, lip, sizeof(lip), &v6);
-                snprintf(lhost, sizeof(lhost), v6 ? "[%s]" : "%s", lip);
-                gen_random_alnum(branch, 14);
-                snprintf(ack, sizeof(ack),
+                /* A non-2xx ACK belongs to the INVITE transaction. A 2xx ACK
+                 * starts a separate transaction with a fresh Via branch. */
+                char ack_via[160];
+                if (code < 300) {
+                    char lip[64], lhost[72], branch[24];
+                    bool v6 = false;
+                    discover_local_ip_for_peer(&from, flen, lip, sizeof(lip), &v6);
+                    snprintf(lhost, sizeof(lhost), v6 ? "[%s]" : "%s", lip);
+                    gen_random_alnum(branch, 14);
+                    snprintf(ack_via, sizeof(ack_via), "SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport",
+                             lhost, g_cfg.sip_port, branch);
+                } else {
+                    snprintf(ack_via, sizeof(ack_via), "%s", g_local_invite_via);
+                }
+                snprintf(g_invite_ack, sizeof(g_invite_ack),
                     "ACK %s SIP/2.0\r\n"
-                    "Via: SIP/2.0/UDP %s:%d;branch=z9hG4bK%s;rport\r\n"
+                    "Via: %s\r\n"
                     "Max-Forwards: 70\r\n"
                     "From: %s\r\n"
                     "To: %s\r\n"
                     "Call-ID: %s\r\n"
                     "CSeq: %u ACK\r\n"
                     "Content-Length: 0\r\n\r\n",
-                    g_sip_remote_uri, lhost, g_cfg.sip_port, branch,
-                    g_sip_from_hdr, g_sip_to_hdr, callid, g_sip_cseq_num);
-                sip_send_raw(&from, flen, ack);
-                g_sip_dlg = SIP_DLG_ACTIVE;
+                    g_sip_remote_uri, ack_via, g_sip_from_hdr, g_sip_to_hdr, callid, seq);
+                g_ack_code = code;
+                g_ack_expires = mono_ms() + 32000;
+                sip_send_raw(&from, flen, g_invite_ack);
                 char dummy_err[64];
-                modem_answer_locked(dummy_err, sizeof(dummy_err));
-            } else if (code >= 400) {
-                g_sip_dlg = SIP_DLG_NONE;
-                rtp_rx_reset();
-                g_rtp_peer_alen = 0;
-                if (code == 486 || code == 603) {
-                    char dummy_err[64];
-                    modem_hangup_locked(dummy_err, sizeof(dummy_err));
+                if (code < 300) {
+                    parse_remote_sdp_locked(body, &from, flen);
+                    g_sip_dlg = SIP_DLG_ACTIVE;
+                    modem_answer_locked(dummy_err, sizeof(dummy_err));
+                } else {
+                    g_sip_dlg = SIP_DLG_NONE;
+                    rtp_rx_reset();
+                    g_rtp_peer_alen = 0;
+                    if (code == 486 || code == 603)
+                        modem_hangup_locked(dummy_err, sizeof(dummy_err));
                 }
             }
         }
@@ -4006,7 +4105,15 @@ static void sip_on_readable(void) {
     }
 
     /* Handle SIP Requests */
-    if (strncmp(buf, "REGISTER ", 9) == 0) {
+    if (strncmp(buf, "ACK ", 4) == 0) {
+        uint32_t seq;
+        if (g_sip_dlg == SIP_DLG_ACTIVE && g_invite_ok.next &&
+            !strcmp(callid, g_sip_callid) && sockaddr_same_ip(&from, &g_sip_dlg_addr) &&
+            sip_cseq(cseq, "ACK", &seq) && seq == g_invite_ok.seq &&
+            sip_same_param(from_h, g_invite_ok.from, ";tag=") &&
+            sip_same_param(to_h, g_invite_ok.to, ";tag="))
+            g_invite_ok.next = 0;
+    } else if (strncmp(buf, "REGISTER ", 9) == 0) {
         if (!sip_check_auth_locked(buf, "REGISTER")) {
             char chal[256], to_tag[200];
             snprintf(chal, sizeof(chal),
@@ -4057,9 +4164,24 @@ static void sip_on_readable(void) {
             pthread_mutex_unlock(&g_lock);
             return;
         }
+        uint32_t seq;
+        if (!sip_cseq(cseq, "INVITE", &seq)) {
+            sip_send_response_locked(&from, flen, 400, "Bad Request", via, from_h, to_h, callid, cseq, NULL, NULL);
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
         /* Handle INVITE retransmission / in-dialog re-INVITE / concurrent call before mutating RTP state or dialing */
         if (g_sip_dlg != SIP_DLG_NONE && g_sip_callid[0] != '\0' &&
             strcmp(callid, g_sip_callid) == 0 && sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
+            if (g_sip_dlg == SIP_DLG_ACTIVE && g_invite_ok.reply[0] && seq <= g_invite_ok.seq) {
+                /* Replay the original transaction, not the SDP side effects. */
+                if (seq == g_invite_ok.seq && sip_same_via(via_raw, g_invite_ok.via))
+                    sip_send_raw(&from, flen, g_invite_ok.reply);
+                else
+                    sip_send_response_locked(&from, flen, 500, "Stale INVITE", via, from_h, to_h, callid, cseq, NULL, NULL);
+                pthread_mutex_unlock(&g_lock);
+                return;
+            }
             char to_resp[320];
             if (strcasestr(to_h, ";tag="))
                 snprintf(to_resp, sizeof(to_resp), "%s", to_h);
@@ -4128,6 +4250,7 @@ static void sip_on_readable(void) {
             pthread_mutex_unlock(&g_lock);
             return;
         }
+        sip_reset_invites();
         g_sip_dlg = SIP_DLG_UAS_RINGING;
         g_sip_dlg_addr = from;
         g_sip_dlg_alen = flen;
@@ -4136,17 +4259,32 @@ static void sip_on_readable(void) {
         snprintf(g_sip_to_hdr, sizeof(g_sip_to_hdr), "%s", to_with_tag);
         snprintf(g_sip_callid, sizeof(g_sip_callid), "%s", callid);
         snprintf(g_sip_cseq_hdr, sizeof(g_sip_cseq_hdr), "%s", cseq);
-        snprintf(g_sip_remote_uri, sizeof(g_sip_remote_uri), "sip:client@%s:%u", peer_ip, peer_port);
+        snprintf(g_sip_remote_uri, sizeof(g_sip_remote_uri),
+                 strchr(peer_ip, ':') ? "sip:client@[%s]:%u" : "sip:client@%s:%u",
+                 peer_ip, peer_port);
     } else if (strncmp(buf, "CANCEL ", 7) == 0 || strncmp(buf, "BYE ", 4) == 0) {
         bool is_cancel = (strncmp(buf, "CANCEL ", 7) == 0);
-        if (g_sip_dlg == SIP_DLG_NONE || g_sip_callid[0] == '\0' ||
+        bool pending = g_sip_dlg == SIP_DLG_UAS_RINGING;
+        uint32_t seq, original;
+        bool match_cancel = !is_cancel ||
+            (sip_cseq(cseq, "CANCEL", &seq) &&
+             (pending ? (sip_cseq(g_sip_cseq_hdr, "INVITE", &original) && seq == original &&
+                         sip_same_via(via_raw, g_sip_via_hdr))
+                      : (g_invite_ok.reply[0] && seq == g_invite_ok.seq &&
+                         sip_same_via(via_raw, g_invite_ok.via))));
+        if (!match_cancel || g_sip_dlg == SIP_DLG_NONE || g_sip_callid[0] == '\0' ||
             strcmp(callid, g_sip_callid) != 0 || !sockaddr_same_ip(&from, &g_sip_dlg_addr)) {
             sip_send_response_locked(&from, flen, 481, "Call/Transaction Does Not Exist", via, from_h, to_h, callid, cseq, NULL, NULL);
             pthread_mutex_unlock(&g_lock);
             return;
         }
         sip_send_response_locked(&from, flen, 200, "OK", via, from_h, to_h, callid, cseq, NULL, NULL);
-        if (is_cancel && g_sip_dlg == SIP_DLG_UAS_RINGING) {
+        if (is_cancel && !pending) {
+            /* RFC 3261 9.2: a CANCEL after the final response has no effect. */
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+        if (is_cancel) {
             sip_send_response_locked(&from, flen, 487, "Request Terminated",
                                      g_sip_via_hdr, g_sip_from_hdr, g_sip_to_hdr, g_sip_callid, g_sip_cseq_hdr, NULL, NULL);
         }
@@ -5265,6 +5403,11 @@ int main(int argc, char **argv) {
             wait_ms = 500;
         else
             wait_ms = scr_awake ? 15000 : -1; /* 0 wakeups/hour when screen is off & no active call */
+        if (g_sip_dlg == SIP_DLG_ACTIVE && g_invite_ok.next) {
+            uint64_t now = mono_ms();
+            int left = g_invite_ok.next > now ? (int)(g_invite_ok.next - now) : 0;
+            if (wait_ms < 0 || wait_ms > left) wait_ms = left;
+        }
         pthread_mutex_unlock(&g_lock);
 
         int pr = poll(pfds, (nfds_t)nfds, wait_ms);
@@ -5280,6 +5423,7 @@ int main(int argc, char **argv) {
 
         uint64_t now_ms = mono_ms();
         pthread_mutex_lock(&g_lock);
+        sip_retry_ok_locked(now_ms);
         modem_dtmf_tick_locked(now_ms);
         voice_sync_wakelock_locked(now_ms);
         call_busy = (g_qmi_state != 0 && g_qmi_state != QMI_CALL_STATE_END) ||
