@@ -767,15 +767,11 @@ static struct sockaddr_storage g_rtp_peer_addr;
 static socklen_t g_rtp_peer_alen = 0;
 static int      g_rtp_pt = 9; /* 9=G722 (16kHz HD), 8=PCMA, 0=PCMU */
 static bool     g_rtp_marker_next = true;
-static bool     g_rtp_dec_reset = true;
 static uint16_t g_rtp_seq = 1;
 static uint32_t g_rtp_ts = 160;
 static uint32_t g_rtp_ssrc = 0x55363050;
 static uint32_t g_last_rfc2833_ts = 0xFFFFFFFFu;
 static G722State g_g722_enc;
-static G722State g_g722_dec;
-static int16_t  g_rtp_dl_prev_s = 0;
-static int16_t  g_rtp_ul_prev_s = 0;
 
 /* Uplink PCM Ring Buffer */
 static pthread_mutex_t g_ul_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1741,8 +1737,124 @@ static void publish_state_locked(bool push_ws) {
 }
 
 /* -------------------- Uplink Jitter Ring Buffer & Downlink Fanout -------------------- */
+/* PT 0/8/9 all use one octet per 8 kHz RTP tick. Keep encoded audio
+ * until playout so a duplicate or reordered packet cannot advance G.722.
+ * g_ul_lock protects this window and decoder. Never take g_lock under it. */
+#define RTP_WINDOW 2048u /* power of two, including across uint32_t wrap */
+#define RTP_MAX_SPAN (12 * RTP_PAYLOAD_20MS)
+static struct {
+    uint32_t ssrc, head;
+    int span, pt;
+    bool known, started, waited;
+    uint8_t data[RTP_WINDOW], valid[RTP_WINDOW];
+    int16_t prev;
+    G722State decoder;
+} rx_rtp;
+
+static void rtp_rx_reset(void) {
+    pthread_mutex_lock(&g_ul_lock);
+    memset(&rx_rtp, 0, sizeof(rx_rtp));
+    pthread_mutex_unlock(&g_ul_lock);
+}
+
+static void rtp_rx_push(uint32_t ssrc, uint32_t ts, int pt, const uint8_t *src, size_t len) {
+    if (!len || len > RTP_WINDOW) return;
+    pthread_mutex_lock(&g_ul_lock);
+    int32_t off = (int32_t)(ts - rx_rtp.head);
+    if (!rx_rtp.known || rx_rtp.ssrc != ssrc || rx_rtp.pt != pt ||
+        off > RTP_MAX_SPAN - (int)len) {
+        /* New stream, long silence or stalled consumer. Bound latency. */
+        memset(&rx_rtp, 0, sizeof(rx_rtp));
+        rx_rtp.known = true;
+        rx_rtp.ssrc = ssrc;
+        rx_rtp.pt = pt;
+        rx_rtp.head = ts;
+        g722_state_init(&rx_rtp.decoder);
+        off = 0;
+    }
+    if (!rx_rtp.started && off < 0 && off >= -2 * RTP_PAYLOAD_20MS &&
+        rx_rtp.span - off <= RTP_MAX_SPAN) {
+        rx_rtp.head = ts;
+        rx_rtp.span -= off;
+        off = 0;
+    }
+    /* Clip the already played prefix. The first arrival owns overlapping ticks. */
+    if (off > -(int32_t)len) {
+        for (size_t i = off < 0 ? (size_t)-off : 0; i < len; ++i) {
+            unsigned pos = (ts + i) & (RTP_WINDOW - 1);
+            if (!rx_rtp.valid[pos]) {
+                rx_rtp.data[pos] = src[i];
+                rx_rtp.valid[pos] = 1;
+            }
+        }
+        if (off + (int)len > rx_rtp.span) rx_rtp.span = off + (int)len;
+    }
+    pthread_mutex_unlock(&g_ul_lock);
+}
+
+/* Called on the 20 ms TX clock. Wait at most one tick for initial lookahead.
+ * A missing interval stays silent rather than moving future speech forward. */
+static bool rtp_rx_pop_locked(int16_t *out) {
+    if (!rx_rtp.known) return false;
+    if (!rx_rtp.waited && ((!rx_rtp.started && rx_rtp.span < 2 * RTP_PAYLOAD_20MS) ||
+                           rx_rtp.span <= 0)) {
+        rx_rtp.waited = true;
+        memset(out, 0, PCM_FRAME_BYTES);
+        return true;
+    }
+    rx_rtp.started = true;
+    for (int i = 0; i < RTP_PAYLOAD_20MS; ) {
+        unsigned pos = (rx_rtp.head + i) & (RTP_WINDOW - 1);
+        if (!rx_rtp.valid[pos]) {
+            out[2*i] = out[2*i + 1] = 0;
+            rx_rtp.prev = 0;
+            ++i;
+            continue;
+        }
+        if (rx_rtp.pt == 9) {
+            int n = 1;
+            while (i+n < RTP_PAYLOAD_20MS && pos+n < RTP_WINDOW && rx_rtp.valid[pos+n]) ++n;
+            g722_decode_64k(&rx_rtp.decoder, out + 2*i, rx_rtp.data + pos, n);
+            memset(rx_rtp.valid + pos, 0, n);
+            i += n;
+        } else {
+            uint8_t code = rx_rtp.data[pos];
+            int16_t cur = rx_rtp.pt == 8 ? alaw_to_pcm16(code) : ulaw_to_pcm16(code);
+            out[2*i] = (int16_t)(((int32_t)rx_rtp.prev + cur) >> 1);
+            out[2*i + 1] = rx_rtp.prev = cur;
+            rx_rtp.valid[pos] = 0;
+            ++i;
+        }
+    }
+    rx_rtp.head += RTP_PAYLOAD_20MS;
+    rx_rtp.span -= RTP_PAYLOAD_20MS;
+    if (rx_rtp.span == 0) rx_rtp.waited = false;
+    if (rx_rtp.span <= -RTP_MAX_SPAN) rx_rtp.known = false;
+    return true;
+}
+
+/* 23-tap Hamming-windowed halfband FIR, Q15, DC gain 1. Filter before
+ * decimating G.711 to avoid folding wideband energy into telephone audio. */
+static int16_t g_dl_history[22];
+static void g711_encode_20ms(uint8_t *dst, const int16_t *pcm, int pt) {
+    static const int coeff[] = { -76, 178, -521, 1266, -2931, 10259 };
+    int16_t x[22 + PCM_FRAME_SAMPLES];
+    memcpy(x, g_dl_history, sizeof(g_dl_history));
+    memcpy(x + 22, pcm, PCM_FRAME_BYTES);
+    for (int i = 0; i < RTP_PAYLOAD_20MS; ++i) {
+        const int16_t *p = x + 2*i;
+        int32_t sum = 16418 * p[11];
+        for (int j = 0; j < 6; ++j)
+            sum += coeff[j] * (p[2*j] + p[22-2*j]);
+        int16_t s = g722_clip_i16((sum + 16384) >> 15);
+        dst[i] = pt == 8 ? pcm16_to_alaw(s) : pcm16_to_ulaw(s);
+    }
+    memcpy(g_dl_history, x + PCM_FRAME_SAMPLES, sizeof(g_dl_history));
+}
+
 static void ul_ring_reset(void) {
     pthread_mutex_lock(&g_ul_lock);
+    memset(&rx_rtp, 0, sizeof(rx_rtp));
     g_ul_r = g_ul_w = g_ul_cnt = 0;
     g_ul_primed = false;
     pthread_mutex_unlock(&g_ul_lock);
@@ -1772,6 +1884,13 @@ static void ul_ring_push(const int16_t *samples, size_t n) {
 
 static void ul_ring_pop_20ms(int16_t out[PCM_FRAME_SAMPLES]) {
     pthread_mutex_lock(&g_ul_lock);
+    if (rtp_rx_pop_locked(out)) {
+        /* Do not replay stale WebAudio samples when a SIP stream ends. */
+        g_ul_r = g_ul_w = g_ul_cnt = 0;
+        g_ul_primed = false;
+        pthread_mutex_unlock(&g_ul_lock);
+        return;
+    }
     if (!g_ul_primed || g_ul_cnt < PCM_FRAME_SAMPLES) {
         if (g_ul_cnt == 0) g_ul_primed = false;
         memset(out, 0, PCM_FRAME_BYTES);
@@ -1814,7 +1933,7 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
 
     if (marker) {
         g722_state_init(&g_g722_enc);
-        g_rtp_dl_prev_s = 0;
+        memset(g_dl_history, 0, sizeof(g_dl_history));
     }
 
     uint8_t pkt[12 + RTP_PAYLOAD_20MS];
@@ -1835,16 +1954,7 @@ static void rtp_send_dl_20ms(const int16_t pcm[PCM_FRAME_SAMPLES]) {
         /* True 16 kHz Wideband HD Voice (ITU-T G.722 64 kbps: 320 samples -> 160 bytes) */
         g722_encode_64k(&g_g722_enc, pkt + 12, pcm, PCM_FRAME_SAMPLES);
     } else {
-        /* Legacy 8 kHz G.711 fallback: 3-tap [1,2,1]/4 anti-aliased 2:1 decimation (320 -> 160 samples) */
-        int16_t prev = g_rtp_dl_prev_s;
-        for (int i = 0; i < RTP_PAYLOAD_20MS; i++) {
-            int32_t s0 = pcm[2 * i];
-            int32_t s1 = pcm[2 * i + 1];
-            int16_t s8 = g722_clip_i16((prev + (s0 << 1) + s1) >> 2);
-            prev = (int16_t)s1;
-            pkt[12 + i] = (pt == 8) ? pcm16_to_alaw(s8) : pcm16_to_ulaw(s8);
-        }
-        g_rtp_dl_prev_s = prev;
+        g711_encode_20ms(pkt + 12, pcm, pt);
     }
     sendto(rfd, pkt, sizeof(pkt), MSG_DONTWAIT, (struct sockaddr *)&dst, alen);
 }
@@ -1914,6 +2024,20 @@ static void dsp_sync_mute(void) {
     pthread_mutex_unlock(&g_dsp_lock);
 }
 
+static void capture_retry(qahw_stream_handle_t *in_hdl, unsigned errors) {
+    if (errors == 4 && g_dsp.stream_standby)
+        g_dsp.stream_standby(in_hdl);
+    unsigned delay_ms = errors < 4 ? 20 : errors < 8 ? 40 : 160;
+    /* Keep hangup responsive and resume quickly on the alerting -> active edge. */
+    for (unsigned elapsed = 0; elapsed < delay_ms && g_dsp.running && !g_stop; elapsed += 20) {
+        usleep(20000);
+        pthread_mutex_lock(&g_lock);
+        bool active = g_qmi_state == QMI_CALL_STATE_CONVERSATION;
+        pthread_mutex_unlock(&g_lock);
+        if (active) break;
+    }
+}
+
 static void *dsp_rx_thread_fn(void *arg) {
     (void)arg;
     qahw_stream_handle_t *in_hdl = NULL;
@@ -1973,6 +2097,7 @@ static void *dsp_rx_thread_fn(void *arg) {
     int cnt3 = 0;
     int16_t prev48_s = 0;
     int16_t prev8_s = 0;
+    unsigned read_errors = 0;
 
     while (g_dsp.running && !g_stop) {
         qahw_buffer_abi_t qb;
@@ -1981,9 +2106,16 @@ static void *dsp_rx_thread_fn(void *arg) {
         qb.size = in_sz;
         ssize_t nr = g_dsp.stream_read(in_hdl, &qb);
         if (nr <= 0) {
-            usleep(10000);
+            /* PAL can fail continuously while the call is alerting. Do not
+             * join a partial frame across a gap or retry every 10 ms forever.
+             * Standby affects only this thread's capture stream. */
+            rx16k_pos = ds_pos = cnt3 = 0;
+            prev48_s = prev8_s = 0;
+            if (g_dsp.running && !g_stop)
+                capture_retry(in_hdl, ++read_errors);
             continue;
         }
+        read_errors = 0;
         size_t valid = ((size_t)nr <= in_sz) ? (size_t)nr : in_sz;
         valid &= ~(size_t)1; /* keep 16-bit sample alignment */
         if (rx_rate == PCM_RATE) {
@@ -2220,7 +2352,7 @@ static void dsp_start_session(void) {
     int vol = g_cfg.volume;
     bool muted = g_muted;
     g_rtp_marker_next = true;
-    g_rtp_dec_reset = true;
+    rtp_rx_reset();
     pthread_mutex_unlock(&g_lock);
 
     dsp_apply_volume_dsp_locked(vol);
@@ -3405,6 +3537,7 @@ static void sip_close_sockets_locked(void) {
     g_sip_reg_exp = 0;
     g_sip_reg_alen = 0;
     g_sip_dlg = SIP_DLG_NONE;
+    rtp_rx_reset();
     g_rtp_peer_alen = 0;
 }
 
@@ -3606,7 +3739,7 @@ static bool parse_remote_sdp_locked(const char *body, const struct sockaddr_stor
 
     g_rtp_pt = chosen_pt;
     g_rtp_marker_next = true;
-    g_rtp_dec_reset = true;
+    rtp_rx_reset();
 
     /* Use symmetric source IP from SIP peer if SDP had RFC1918/NAT mismatch, else SDP c= */
     if (fallback_peer && fplen > 0) {
@@ -3706,6 +3839,7 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
                                      g_sip_via_hdr, g_sip_from_hdr, g_sip_to_hdr,
                                      g_sip_callid, g_sip_cseq_hdr, NULL, NULL);
             g_sip_dlg = SIP_DLG_NONE;
+            rtp_rx_reset();
             g_rtp_peer_alen = 0;
         }
         return;
@@ -3741,7 +3875,7 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
         gen_random_alnum(branch, 14);
         g_rtp_pt = 9;
         g_rtp_marker_next = true;
-        g_rtp_dec_reset = true;
+        rtp_rx_reset();
         build_local_sdp_locked(&g_sip_dlg_addr, g_sip_dlg_alen, sdp, sizeof(sdp));
         snprintf(pkt, sizeof(pkt),
             "INVITE %s SIP/2.0\r\n"
@@ -3793,6 +3927,7 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
             cs, m);
         sip_send_raw(&g_sip_dlg_addr, g_sip_dlg_alen, pkt);
         g_sip_dlg = SIP_DLG_NONE;
+        rtp_rx_reset();
         g_rtp_peer_alen = 0;
     }
 }
@@ -3858,6 +3993,7 @@ static void sip_on_readable(void) {
                 modem_answer_locked(dummy_err, sizeof(dummy_err));
             } else if (code >= 400) {
                 g_sip_dlg = SIP_DLG_NONE;
+                rtp_rx_reset();
                 g_rtp_peer_alen = 0;
                 if (code == 486 || code == 603) {
                     char dummy_err[64];
@@ -4015,6 +4151,7 @@ static void sip_on_readable(void) {
                                      g_sip_via_hdr, g_sip_from_hdr, g_sip_to_hdr, g_sip_callid, g_sip_cseq_hdr, NULL, NULL);
         }
         g_sip_dlg = SIP_DLG_NONE;
+        rtp_rx_reset();
         g_rtp_peer_alen = 0;
         char err[64];
         modem_hangup_locked(err, sizeof(err));
@@ -4056,7 +4193,8 @@ static void rtp_on_readable(void) {
         int cc = pkt[0] & 0x0F;
         bool ext = (pkt[0] & 0x10) != 0;
         size_t hdr_len = 12 + (size_t)cc * 4;
-        if (ext && hdr_len + 4 <= (size_t)n) {
+        if (ext) {
+            if (hdr_len + 4 > (size_t)n) continue;
             uint16_t elen = ((uint16_t)pkt[hdr_len + 2] << 8) | pkt[hdr_len + 3];
             hdr_len += 4 + (size_t)elen * 4;
         }
@@ -4066,6 +4204,13 @@ static void rtp_on_readable(void) {
         uint32_t ts = ((uint32_t)pkt[4]<<24) | ((uint32_t)pkt[5]<<16) | ((uint32_t)pkt[6]<<8) | pkt[7];
         const uint8_t *payload = pkt + hdr_len;
         size_t plen = (size_t)n - hdr_len;
+
+        if (pkt[0] & 0x20) {
+            size_t pad = pkt[n - 1];
+            if (!pad || pad >= plen) continue;
+            plen -= pad;
+        }
+        if (pt != 9 && pt != 0 && pt != 8 && !(pt == 101 && plen >= 4)) continue;
 
         /* Authenticate RTP source IP against the active SIP dialog before accepting peer port or audio */
         pthread_mutex_lock(&g_lock);
@@ -4086,32 +4231,10 @@ static void rtp_on_readable(void) {
             pthread_mutex_unlock(&g_lock);
             continue;
         }
-        bool need_dec_rst = g_rtp_dec_reset;
-        g_rtp_dec_reset = false;
+        uint32_t ssrc = ((uint32_t)pkt[8]<<24) | ((uint32_t)pkt[9]<<16) |
+                        ((uint32_t)pkt[10]<<8) | pkt[11];
+        rtp_rx_push(ssrc, ts, pt, payload, plen);
         pthread_mutex_unlock(&g_lock);
-
-        if (need_dec_rst) {
-            g722_state_init(&g_g722_dec);
-            g_rtp_ul_prev_s = 0;
-        }
-
-        if (pt != 9 && pt != 0 && pt != 8) continue;
-        if (plen > 320) plen = 320; /* up to 40ms RTP packet -> 640 samples @ 16kHz */
-        int16_t pcm16k[640];
-        if (pt == 9) {
-            g722_decode_64k(&g_g722_dec, pcm16k, payload, plen);
-            ul_ring_push(pcm16k, plen * 2);
-        } else {
-            int16_t prev = g_rtp_ul_prev_s;
-            for (size_t i = 0; i < plen; i++) {
-                int16_t cur = (pt == 8) ? alaw_to_pcm16(payload[i]) : ulaw_to_pcm16(payload[i]);
-                pcm16k[2 * i]     = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
-                pcm16k[2 * i + 1] = cur;
-                prev = cur;
-            }
-            g_rtp_ul_prev_s = prev;
-            ul_ring_push(pcm16k, plen * 2);
-        }
     }
 }
 
