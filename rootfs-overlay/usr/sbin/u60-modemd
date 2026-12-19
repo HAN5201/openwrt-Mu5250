@@ -2809,8 +2809,14 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 	let wcfg = read_first('/dev/.u60-wlan-gipaconfig', '');
 	if (wcfg == '') {
 		let ini_raw = fs.readfile('/data/openwrt-custom/state/WCNSS_qcom_cfg.ini') || '';
-		let im = match(ini_raw, /(?:^|\n)gIPAConfig=([^\r\n]+)/);
-		wcfg = im ? trim(im[1]) : '0';
+		wcfg = '0';
+		for (let line in split(ini_raw, '\n')) {
+			if (substr(line, 0, 11) != 'gIPAConfig=') continue;
+			let value = trim(substr(line, 11));
+			if (match(value, /^(0[xX][0-9A-Fa-f]+|[0-9]+)$/))
+				wcfg = match(value, /^(0[xX])?0+$/) ? '0' : value;
+			break;
+		}
 	}
 	let wdi3_active = !!(fs.access('/sys/module/wlan') && wcfg != '' && wcfg != '0' && wcfg != '0x0');
 	let ipacm_running = (supported && enabled) ? check_ipacm_running(mono_s) : false;
