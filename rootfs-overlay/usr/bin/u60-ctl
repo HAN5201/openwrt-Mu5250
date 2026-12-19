@@ -2159,6 +2159,13 @@ if (cmd == 'signaling') {
 	let out = sh(`${QMI_DIAG} set-imei '${orig}'`);
 	print((out || '{"ok":false}') + '\n');
 } else if (cmd == 'set-imei2') {
+	if (!fs.access(ORIG_IMEI2)) {
+		let cur = safe_json(trim(sh(`${QMI_DIAG} get-imei2`)), null);
+		if (cur && cur.ok && cur.imei2 && (cur.source == 'dms_sub2' || cur.source == 'nv')) {
+			fs.mkdir('/data/openwrt-custom/state');
+			fs.writefile(ORIG_IMEI2, cur.imei2 + '\n');
+		}
+	}
 	let imei2 = replace(ARGV[1] || '', /[^0-9]/g, '');
 	let out = sh(`${QMI_DIAG} set-imei2 '${imei2}'`);
 	print((out || '{"ok":false}') + '\n');
@@ -2166,8 +2173,8 @@ if (cmd == 'signaling') {
 	let out = trim(sh(`${QMI_DIAG} get-imei2`));
 	let j = safe_json(out, null);
 	if (j && j.ok && j.imei2) {
-		// 首次读到第二卡槽 IMEI 时留一份出厂备份
-		if (!fs.access(ORIG_IMEI2)) {
+		// 首次从基带真实读到第二卡槽 IMEI 时留一份出厂备份
+		if (!fs.access(ORIG_IMEI2) && (j.source == 'dms_sub2' || j.source == 'nv')) {
 			fs.mkdir('/data/openwrt-custom/state');
 			fs.writefile(ORIG_IMEI2, j.imei2 + '\n');
 		}

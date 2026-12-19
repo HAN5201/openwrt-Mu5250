@@ -22,6 +22,9 @@
         return !!window.navigator.standalone ||
           (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
       }
+      var baseWinH = 0;
+      var lastLand = null;
+      var hasTouch = ('ontouchstart' in window) || ((navigator && navigator.maxTouchPoints) > 0);
       function syncViewport() {
         var isStandalone = checkStandalone();
         root.classList.toggle('ios-pwa', isStandalone);
@@ -32,6 +35,10 @@
         var scr = window.screen;
         var isLand = (window.matchMedia && window.matchMedia('(orientation: landscape)').matches) ||
           Math.abs(window.orientation || 0) === 90;
+        if (lastLand !== isLand) {
+          baseWinH = winH;
+          lastLand = isLand;
+        }
         var sMin = scr ? Math.min(scr.width || 0, scr.height || 0) : 0;
         var sMax = scr ? Math.max(scr.width || 0, scr.height || 0) : 0;
         var scrH = isLand ? sMin : sMax;
@@ -39,7 +46,11 @@
         var active = document.activeElement;
         var editing = !!(active && (active.isContentEditable ||
           /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '')));
-        var kbOpen = editing && winH > 0 && vvH > 0 && (winH - vvH) > 100;
+        if (!editing && winH > 0) {
+          baseWinH = hasTouch ? Math.max(baseWinH, winH) : winH;
+        }
+        var refH = Math.max(winH, baseWinH);
+        var kbOpen = editing && refH > 0 && effH > 0 && (refH - effH) > 100;
         root.classList.toggle('kb-open', kbOpen);
 
         if (isStandalone && !kbOpen && scrH > 0 && winH > 0 && (scrH - winH) >= 0 && (scrH - winH) <= 110) {

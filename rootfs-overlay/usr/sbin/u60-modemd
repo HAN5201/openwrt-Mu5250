@@ -1555,23 +1555,23 @@ function poll_modem_slow() {
 	}
 	cached_slow.original_imei = read_first(ORIG_IMEI, cached_slow.imei);
 
-	// 1b. IMEI2：优先使用写入缓存；缺失时通过 DMS subscription 2 读取，失败每 10 分钟重试
-	let imei2_cache = trim(fs.readfile(IMEI2_CACHE) || '');
-	if (imei2_cache && length(imei2_cache) == 15 && imei2_cache != cached_slow.imei2)
-		cached_slow.imei2 = imei2_cache;
-	if (!cached_slow.imei2 && time() >= g_imei2_next_try_s) {
+	// 1b. IMEI2：优先通过 DMS subscription 2 读取真实生效值（失败回退本地缓存，每 10 分钟按单调时钟重试）
+	let mono_now_s = now_monotonic_s();
+	if (!cached_slow.imei2 && (g_imei2_next_try_s == 0 || mono_now_s >= g_imei2_next_try_s || mono_now_s < g_imei2_next_try_s - 600)) {
 		let id2j = safe_json(sh(`${QMI_DIAG} get-imei2`), {});
 		if (id2j && id2j.ok && id2j.imei2) {
 			cached_slow.imei2 = id2j.imei2;
-			if (!fs.access(ORIG_IMEI2)) {
+			if (!fs.access(ORIG_IMEI2) && (id2j.source == 'dms_sub2' || id2j.source == 'nv')) {
 				fs.mkdir('/data/openwrt-custom/state');
 				fs.writefile(ORIG_IMEI2, id2j.imei2 + '\n');
 			}
 		} else {
-			g_imei2_next_try_s = time() + 600;
+			let imei2_cache = trim(fs.readfile(IMEI2_CACHE) || '');
+			if (length(imei2_cache) == 15) cached_slow.imei2 = imei2_cache;
+			g_imei2_next_try_s = mono_now_s + 600;
 		}
 	}
-	cached_slow.original_imei2 = cached_slow.imei2 ? read_first(ORIG_IMEI2, cached_slow.imei2) : '';
+	cached_slow.original_imei2 = read_first(ORIG_IMEI2, cached_slow.imei2);
 
 	// 2. Mode & Band Lock Preferences
 	let pref = sh('qmicli -d qrtr://3 --nas-get-system-selection-preference');
