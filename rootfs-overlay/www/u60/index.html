@@ -36,7 +36,10 @@
         var sMax = scr ? Math.max(scr.width || 0, scr.height || 0) : 0;
         var scrH = isLand ? sMin : sMax;
         var effH = vvH || winH;
-        var kbOpen = scrH > 0 && effH > 0 && (scrH - effH) > 140;
+        var active = document.activeElement;
+        var editing = !!(active && (active.isContentEditable ||
+          /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '')));
+        var kbOpen = editing && winH > 0 && vvH > 0 && (winH - vvH) > 100;
         root.classList.toggle('kb-open', kbOpen);
 
         if (isStandalone && !kbOpen && scrH > 0 && winH > 0 && (scrH - winH) >= 0 && (scrH - winH) <= 110) {
@@ -54,6 +57,8 @@
       }
       window.addEventListener('orientationchange', function () { setTimeout(syncViewport, 80); });
       window.addEventListener('pageshow', syncViewport);
+      document.addEventListener('focusin', syncViewport);
+      document.addEventListener('focusout', function () { setTimeout(syncViewport, 100); });
     })();
   </script>
 </head>
@@ -129,6 +134,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="/u60/sig-flow.js?v=20261217-cell1"></script>
-  <script src="/u60/app.js?v=20261217-p3d"></script>
+  <script src="/u60/app.js?v=20261219-imei2"></script>
 </body>
 </html>

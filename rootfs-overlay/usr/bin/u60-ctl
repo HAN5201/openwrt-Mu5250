@@ -11,6 +11,7 @@ const NBR_ACTIVE    = '/tmp/u60-nbr-active';
 const SCR_SMS_CACHE = '/tmp/u60-scr-sms.json';
 const LOCK_STATE    = '/data/openwrt-custom/state/modem-lock.json';
 const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
+const ORIG_IMEI2    = '/data/openwrt-custom/state/original-imei2.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
 const SMS_ARCH_FILE = '/data/openwrt-custom/state/sms-archive.json';
 const SMS_ARCH_LOCK = '/tmp/u60-sms-archive.lock';
@@ -2156,6 +2157,29 @@ if (cmd == 'signaling') {
 		exit(1);
 	}
 	let out = sh(`${QMI_DIAG} set-imei '${orig}'`);
+	print((out || '{"ok":false}') + '\n');
+} else if (cmd == 'set-imei2') {
+	let imei2 = replace(ARGV[1] || '', /[^0-9]/g, '');
+	let out = sh(`${QMI_DIAG} set-imei2 '${imei2}'`);
+	print((out || '{"ok":false}') + '\n');
+} else if (cmd == 'get-imei2') {
+	let out = trim(sh(`${QMI_DIAG} get-imei2`));
+	let j = safe_json(out, null);
+	if (j && j.ok && j.imei2) {
+		// 首次读到第二卡槽 IMEI 时留一份出厂备份
+		if (!fs.access(ORIG_IMEI2)) {
+			fs.mkdir('/data/openwrt-custom/state');
+			fs.writefile(ORIG_IMEI2, j.imei2 + '\n');
+		}
+	}
+	print((out || '{"ok":false,"error":"IMEI2 读取无响应"}') + '\n');
+} else if (cmd == 'restore-imei2') {
+	let orig2 = trim(fs.readfile(ORIG_IMEI2) || '');
+	if (length(orig2) != 15) {
+		print('{"ok":false,"error":"未找到原机 IMEI2 备份"}\n');
+		exit(1);
+	}
+	let out = sh(`${QMI_DIAG} set-imei2 '${orig2}'`);
 	print((out || '{"ok":false}') + '\n');
 } else if (cmd == 'at') {
 	let at_cmd = trim(ARGV[1] || '');
