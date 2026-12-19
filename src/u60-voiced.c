@@ -4017,6 +4017,31 @@ static void sip_on_modem_state_change_locked(uint8_t prev_qmi, uint8_t new_qmi) 
     }
 }
 
+/* RFC 3581: fill a requested valueless rport on the top Via. A branch
+ * containing the word "rport" is not a request for symmetric signalling. */
+static void sip_response_via(char *out, size_t cap, const char *raw,
+                             const char *ip, uint16_t port) {
+    const char *end = raw + strcspn(raw, ",");
+    const char *rport = NULL, *received = NULL;
+    for (const char *p = raw; p < end; ++p) {
+        if (*p != ';') continue;
+        const char *key = p + 1;
+        key += strspn(key, " \t");
+        size_t n = strcspn(key, "=;, \t");
+        const char *next = key + n;
+        next += strspn(next, " \t");
+        if (n == 5 && !strncasecmp(key, "rport", n) && (next == end || *next == ';'))
+            rport = key + n;
+        if (n == 8 && !strncasecmp(key, "received", n) && *next == '=')
+            received = key;
+    }
+    const char *insert = rport ? rport : end;
+    char suffix[8] = "";
+    if (rport) snprintf(suffix, sizeof(suffix), "=%u", port);
+    snprintf(out, cap, "%.*s%s%.*s%s%s%s", (int)(insert - raw), raw, suffix,
+             (int)(end - insert), insert, received ? "" : ";received=", received ? "" : ip, end);
+}
+
 static void sip_on_readable(void) {
     char buf[4096];
     struct sockaddr_storage from;
@@ -4038,10 +4063,7 @@ static void sip_on_readable(void) {
     uint16_t peer_port = 0;
     format_sockaddr_ip_port(&from, peer_ip, sizeof(peer_ip), &peer_port);
     char via[320];
-    if (strcasestr(via_raw, "rport"))
-        snprintf(via, sizeof(via), "%s;received=%s", via_raw, peer_ip);
-    else
-        snprintf(via, sizeof(via), "%s;received=%s;rport=%u", via_raw, peer_ip, peer_port);
+    sip_response_via(via, sizeof(via), via_raw, peer_ip, peer_port);
 
     const char *body = strstr(buf, "\r\n\r\n");
     if (body) body += 4;

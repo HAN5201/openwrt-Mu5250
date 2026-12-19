@@ -39,6 +39,25 @@ static void deliver(const char *line, const char *v, const char *cseq,
     sip_on_readable();
 }
 
+static void via_params(void) {
+    char msg[2048], result[320], expected[32];
+    strcpy(g_sip_callid, "options@localhost");
+    deliver("OPTIONS sip:b@localhost SIP/2.0",
+            "SIP/2.0/UDP localhost;rport;branch=z9hG4bK-test",
+            "1 OPTIONS", "<sip:a@localhost>;tag=a", "<sip:b@localhost>", "");
+    assert(read_phone(msg, 500) && sip_get_hdr(msg, "Via", NULL, result, sizeof(result)));
+    const struct sockaddr_in *addr = (const struct sockaddr_in *)&g_sip_reg_addr;
+    snprintf(expected, sizeof(expected), ";rport=%u;", ntohs(addr->sin_port));
+    CHECK("requested rport echoes UDP source", strstr(result, expected) &&
+          strstr(result, "branch=z9hG4bK-test") && strstr(result, ";received=127.0.0.1"));
+    sip_response_via(result, sizeof(result), "SIP/2.0/UDP local;branch=z9hG4bK-rport", "::1", 5000);
+    CHECK("no unsolicited rport", !strstr(result, ";rport") && strstr(result, ";received=::1"));
+    sip_response_via(result, sizeof(result), "SIP/2.0/UDP local;RPORT, SIP/2.0/UDP hop;rport", "::1", 5000);
+    CHECK("top Via only", !strcmp(result, "SIP/2.0/UDP local;RPORT=5000;received=::1, SIP/2.0/UDP hop;rport"));
+    sip_response_via(result, sizeof(result), "SIP/2.0/UDP local;rport=5000;received=::1", "::1", 5000);
+    CHECK("no duplicated parameters", !strcmp(result, "SIP/2.0/UDP local;rport=5000;received=::1"));
+}
+
 static void outgoing(void) {
     /* Seed the state after an initial INVITE, without placing a call. */
     g_sip_dlg = SIP_DLG_UAS_RINGING;
@@ -181,6 +200,7 @@ int main(void) {
     g_cfg.rtp_port = 19002;
     strcpy(g_cfg.sip_user, "client");
     g_sip_reg_exp = time(NULL) + 300;
+    via_params();
     outgoing();
     ringing_cancel();
     incoming();
